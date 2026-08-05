@@ -1,0 +1,16 @@
+# Build output
+build/
+output/
+*.z64
+*.n64
+*.o
+*.d
+*.elf
+*.dfs
+
+# Host-side renders. Verification artefacts, not sources.
+*.wav
+
+# testdata/ IS committed -- the corpus is CC0. See testdata/README.md.
+
+.DS_Store
