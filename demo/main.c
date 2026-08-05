@@ -13,6 +13,8 @@
  *   B               stop
  *   Start           pause / resume
  *   L / R           master volume down / up
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 #include <libdragon.h>

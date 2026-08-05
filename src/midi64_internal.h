@@ -6,6 +6,8 @@
  * fixed-point integer -- see the Q-format conventions below -- because that is
  * what makes a host render and an N64 render produce identical bytes. The
  * VR4300 has a usable FPU; the reason to avoid it is reproducibility, not speed.
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef MIDI64_INTERNAL_H__

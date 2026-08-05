@@ -8,6 +8,8 @@
  * here should match one rendered on hardware byte for byte.
  *
  *     ./render song.mid out.wav [-r rate] [-s seconds] [-v volume] [--stats]
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 #include <stdio.h>

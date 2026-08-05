@@ -17,6 +17,8 @@
  *     midi64_player_init(&player, &song, 22050, NULL);
  *     midi64_mixer_play(&player, 1);   // occupy mixer channel 1
  * @endcode
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 #ifndef MIDI64_H__
@@ -84,7 +86,8 @@ typedef struct midi64_config_t {
     midi64_synth_kind_t synth;   /**< Default MIDI64_SYNTH_PROCEDURAL */
     const char *bank_path;       /**< Required when synth == MIDI64_SYNTH_BANK */
     bool  loop;                  /**< Restart at end of song. Default true. */
-    int   master_volume;         /**< Q15 gain, 32768 == unity. Default 24576 (0.75). */
+    int   master_volume;         /**< Q15 gain, 32768 == unity. 0 selects the default,
+                                  *   which is 16384 -- see src/midi64.c for why. */
 } midi64_config_t;
 
 /** Opaque synth state; size is known so the player can embed it. */
@@ -134,9 +137,12 @@ void midi64_song_close(midi64_song_t *song);
 uint32_t midi64_song_duration_ms(const midi64_song_t *song);
 
 /**
- * @brief Copy the first track-name meta event into @p out.
+ * @brief Copy the sequence name into @p out.
  *
- * Many files put the song title there. Returns false and writes "" if absent.
+ * Read from track 0 only, where format 1 puts the *sequence* name; in later
+ * tracks the same meta event is the track or instrument name. Most files carry
+ * no sequence name at all, so this returns false more often than not -- prefer
+ * the filename. See docs/LIMITS.md.
  */
 bool midi64_song_title(const midi64_song_t *song, char *out, size_t outsz);
 

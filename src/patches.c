@@ -16,6 +16,8 @@
  * Per-patch `gain` exists because the shapes are wildly unequal in power: a
  * band-limited saw carries roughly 3x the RMS of a sine at the same peak, so
  * without a trim the string patches bury everything else in the mix.
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 #include "midi64_internal.h"

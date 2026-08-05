@@ -11,6 +11,8 @@
  * tick is 114.8 frames, and rounding that to 115 every tick drifts by a full
  * beat about every 90 seconds. Keeping the residue in @ref tick_frac makes the
  * error bounded rather than cumulative, and it survives tempo changes.
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 #include <stdlib.h>

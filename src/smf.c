@@ -8,6 +8,8 @@
  * bounds-checked against the chunk end -- including the ones that "cannot"
  * overrun, because a truncated download is a perfectly ordinary way to get a
  * chunk whose declared length exceeds the bytes actually present.
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 #include <stdio.h>

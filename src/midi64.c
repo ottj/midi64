@@ -1,6 +1,8 @@
 /**
  * @file midi64.c
  * @brief Player lifecycle and the render loop that drives sequencer and synth.
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 #include <stdlib.h>

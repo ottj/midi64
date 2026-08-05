@@ -15,6 +15,8 @@
  * Nyquist for the highest note in its octave. A naive saw is unusable above
  * about MIDI note 60 at 22 kHz -- the aliased partials fold down into the
  * middle of the mix and the whole arrangement sounds detuned.
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 #include <stdlib.h>

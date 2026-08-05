@@ -149,5 +149,11 @@ falling back, so a build handed a `bank_path` it cannot honour says so.
 
 ## License
 
-Not chosen yet. Note that the sibling `lithium64` is GPLv3 by inheritance from sodium64; midi64
-is original work and carries no such constraint, so this is an open decision.
+**MIT** — see [LICENSE](LICENSE). Every source file carries an SPDX tag.
+
+Chosen because midi64 is a library meant to be embedded. MIT drops into AGPL projects (MainMenu),
+GPL ones (lithium64) and permissive ones alike, and sits comfortably on top of libdragon, which is
+public domain. GPL would have covered the first two and blocked the third for no gain.
+
+The MIDI files in [`testdata/`](testdata/) are **not** covered by it: they are CC0, public domain,
+and carry no copyright of their own.

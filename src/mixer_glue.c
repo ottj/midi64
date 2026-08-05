@@ -21,6 +21,8 @@
  * once: both would pull from the same generator and each would get half the
  * frames. wav64 can do this because it re-seeks the source file per channel;
  * there is no equivalent here.
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 #ifdef N64
