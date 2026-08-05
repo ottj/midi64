@@ -65,9 +65,22 @@ static const uint32_t note_base_q16[12] = {
     757749, 802807, 850544, 901120, 954703, 1011473
 };
 
-/** 2^(1/3072) in Q32 -- one 256th of a semitone. Accumulating this 255 times
- *  drifts by 2e-8, which is 0.00003 cents. */
-#define SEMITONE_256_Q32  4295936495ULL
+/** 2^(1/3072) -- one 256th of a semitone -- in **Q30**, not Q32.
+ *
+ * Q32 is the natural format here and it is wrong: the accumulator step is
+ * `r = (r * SEMITONE) >> 30` with both operands near full scale, and in Q32
+ * that product is 1.8455e19 against a uint64 ceiling of 1.8447e19. It overflows
+ * on the very first multiply and every entry after inc_frac[0] came out as 14
+ * or 15 instead of ~65536.
+ *
+ * The effect was invisible for an unbent note, whose sub-semitone index is
+ * always 0, and catastrophic for anything else: a bent note played at 1/4369 of
+ * its frequency, and every sampled region with fine tuning did the same. It
+ * survived because tools/pitchtest.py had no pitch-bend case. It does now.
+ *
+ * Q30 leaves the product at 1.15e18, comfortably inside the range, and the
+ * accumulated drift over 255 steps is one part in 65536 -- 0.026 cents. */
+#define SEMITONE_256_Q30  1073984124ULL
 
 /** @brief Frequency of a MIDI note in Q16.16 Hz. */
 static uint32_t note_freq_q16(int note) {
@@ -84,10 +97,10 @@ static void build_pitch_tables(m64_synth_t *s) {
         uint64_t inc = ((uint64_t)note_freq_q16(n) << 16) / (uint64_t)s->samplerate;
         s->inc_note[n] = (inc > 0xffffffffULL) ? 0xffffffffU : (uint32_t)inc;
     }
-    uint64_t r = 1ULL << 32;
+    uint64_t r = 1ULL << 30;
     for (int f = 0; f < 256; f++) {
-        s->inc_frac[f] = (uint32_t)(r >> 16);          /* Q16 ratio */
-        r = (r * SEMITONE_256_Q32) >> 32;
+        s->inc_frac[f] = (uint32_t)(r >> 14);          /* Q30 -> Q16 ratio */
+        r = (r * SEMITONE_256_Q30) >> 30;
     }
 }
 
@@ -345,27 +358,26 @@ static int32_t env_blocks(const m64_synth_t *s, int ms) {
     return b < 1 ? 1 : b;
 }
 
-static void env_enter(m64_synth_t *s, m64_voice_t *v, m64_env_stage_t st,
-                      const m64_patch_t *p) {
+void m64_env_enter(m64_synth_t *s, m64_voice_t *v, m64_env_stage_t st) {
     v->stage = st;
     switch (st) {
         case M64_ENV_ATTACK:
             v->env_target = M64_ONE_Q15;
-            v->env_step = (v->env_target - v->env) / env_blocks(s, p->attack_ms);
+            v->env_step = (v->env_target - v->env) / env_blocks(s, v->atk_ms);
             if (v->env_step <= 0) v->env_step = 1;
             break;
         case M64_ENV_DECAY:
-            v->env_target = p->sustain;
-            v->env_step = (v->env_target - v->env) / env_blocks(s, p->decay_ms);
+            v->env_target = v->sus_level;
+            v->env_step = (v->env_target - v->env) / env_blocks(s, v->dec_ms);
             if (v->env_step >= 0) v->env_step = -1;
             break;
         case M64_ENV_SUSTAIN:
-            v->env_target = p->sustain;
+            v->env_target = v->sus_level;
             v->env_step = 0;
             break;
         case M64_ENV_RELEASE:
             v->env_target = 0;
-            v->env_step = -v->env / env_blocks(s, p->release_ms);
+            v->env_step = -v->env / env_blocks(s, v->rel_ms);
             if (v->env_step >= 0) v->env_step = -1;
             break;
         case M64_ENV_IDLE:
@@ -376,11 +388,7 @@ static void env_enter(m64_synth_t *s, m64_voice_t *v, m64_env_stage_t st,
 
 /** @brief Advance one voice's envelope by one control block.
  *  @return the level at the end of the block; the caller ramps to it. */
-static int32_t env_tick(m64_synth_t *s, m64_voice_t *v) {
-    const m64_patch_t *p = (v->channel == MIDI64_DRUM_CHANNEL)
-                         ? m64_patch_for_drum(v->note, NULL)
-                         : m64_patch_for_program(v->bk.patch);
-
+int32_t m64_env_tick(m64_synth_t *s, m64_voice_t *v) {
     if (v->stage == M64_ENV_IDLE || v->stage == M64_ENV_SUSTAIN) return v->env;
 
     int32_t e = v->env + v->env_step;
@@ -389,19 +397,18 @@ static int32_t env_tick(m64_synth_t *s, m64_voice_t *v) {
         e = v->env_target;
         switch (v->stage) {
             case M64_ENV_ATTACK:
-                v->env = e; env_enter(s, v, M64_ENV_DECAY, p);
+                v->env = e; m64_env_enter(s, v, M64_ENV_DECAY);
                 break;
             case M64_ENV_DECAY:
                 v->env = e;
-                /* A patch with no sustain level is one-shot: the decay *is* the
+                /* A voice with no sustain level is one-shot: the decay *is* the
                  * whole note, and reaching the floor frees the voice. This is
-                 * what makes pianos and drums release their voices without ever
-                 * seeing a note-off. */
-                if (p->sustain > 0) env_enter(s, v, M64_ENV_SUSTAIN, p);
-                else                env_enter(s, v, M64_ENV_IDLE, p);
+                 * what makes pianos and drums release without a note-off. */
+                if (v->sus_level > 0) m64_env_enter(s, v, M64_ENV_SUSTAIN);
+                else                  m64_env_enter(s, v, M64_ENV_IDLE);
                 break;
             case M64_ENV_RELEASE:
-                v->env = e; env_enter(s, v, M64_ENV_IDLE, p);
+                v->env = e; m64_env_enter(s, v, M64_ENV_IDLE);
                 break;
             default: break;
         }
@@ -416,9 +423,6 @@ static int32_t env_tick(m64_synth_t *s, m64_voice_t *v) {
 
 /** @brief Recompute a voice's stereo gains from velocity, channel and patch. */
 static void update_gains(m64_synth_t *s, m64_voice_t *v, const m64_channel_t *c) {
-    const m64_patch_t *p = (v->channel == MIDI64_DRUM_CHANNEL)
-                         ? m64_patch_for_drum(v->note, NULL)
-                         : m64_patch_for_program(v->bk.patch);
     (void)s;
 
     /* Velocity is squared, which is much closer to how loudness is perceived
@@ -432,7 +436,7 @@ static void update_gains(m64_synth_t *s, m64_voice_t *v, const m64_channel_t *c)
 
     int32_t g = (vel * vol) >> M64_Q15;
     g = (g * exp) >> M64_Q15;
-    g = (g * p->gain) >> M64_Q15;
+    g = (g * v->patch_gain) >> M64_Q15;
 
     /* Constant-power pan straight off the sine polynomial: pan 0 reads sin(0)
      * and pan 127 reads sin(pi/2), so the pair sums to unity power at every
@@ -491,16 +495,6 @@ static m64_voice_t *alloc_voice(m64_synth_t *s) {
 }
 
 void m64_synth_note_on(m64_synth_t *s, const m64_channel_t *c, int chn, int note, int vel) {
-    const m64_patch_t *p;
-    int32_t pitch;
-
-    if (chn == MIDI64_DRUM_CHANNEL) {
-        p = m64_patch_for_drum(note, &pitch);
-    } else {
-        p = m64_patch_for_program(c->program);
-        pitch = (int32_t)note << 8;
-    }
-
     m64_voice_t *v = alloc_voice(s);
     if (!v) return;
 
@@ -511,34 +505,25 @@ void m64_synth_note_on(m64_synth_t *s, const m64_channel_t *c, int chn, int note
     v->age      = ++s->age_counter;
     v->one_shot = (chn == MIDI64_DRUM_CHANNEL);
     v->held     = !v->one_shot;
-    v->base_pitch_q8 = pitch;
-    v->bk.patch = (uint8_t)(chn == MIDI64_DRUM_CHANNEL ? note : c->program);
 
+    /* Default pitch and trim. A backend may override either in start(): the
+     * procedural one retunes percussion to its kit pitch, the sampled one
+     * leaves the key alone and lets the region's root key do the work. */
+    v->base_pitch_q8 = (int32_t)note << 8;
+    v->patch_gain = M64_ONE_Q15;
     update_pitch(s, v, c);
+
+    s->be->start(s, v, c);
+
+    /* A backend with nothing to play for this note says so by parking the
+     * voice; do not start an envelope on silence. */
+    if (v->stage == M64_ENV_IDLE && v->atk_ms == 0 && v->sus_level == 0 &&
+        v->dec_ms == 0 && v->rel_ms == 0)
+        return;
+
     update_gains(s, v, c);
-
-    v->bk.table = table_for(s, p->shape, pitch >> 8);
-    v->bk.noise_mix = p->noise_mix;
-    /* Seeding from the age counter rather than a constant stops every snare hit
-     * from being the identical waveform, which is audible as a machine-gun
-     * quality on fast rolls. Any non-zero seed works; an LFSR that reaches zero
-     * stays there. */
-    v->bk.noise_state = 0x9e3779b9u ^ (v->age * 2654435761u);
-    if (v->bk.noise_state == 0) v->bk.noise_state = 1;
-
-    if (p->cutoff_hz > 0) {
-        /* One-pole corner: coeff = 2*pi*fc/sr, valid while fc is well under
-         * Nyquist. 205887 is 2*pi in Q15. */
-        int32_t coeff = (int32_t)(((int64_t)p->cutoff_hz * 205887) / s->samplerate);
-        if (coeff > M64_ONE_Q15) coeff = M64_ONE_Q15;
-        if (coeff < 1) coeff = 1;
-        v->bk.lp_coeff = coeff;
-    } else {
-        v->bk.lp_coeff = 0;
-    }
-
     v->env = 0;
-    env_enter(s, v, M64_ENV_ATTACK, p);
+    m64_env_enter(s, v, M64_ENV_ATTACK);
 }
 
 void m64_synth_note_off(m64_synth_t *s, const m64_channel_t *c, int chn, int note) {
@@ -610,17 +595,49 @@ static void be_close(m64_synth_t *s) {
 }
 
 static void be_start(m64_synth_t *s, m64_voice_t *v, const m64_channel_t *c) {
-    /* Everything a procedural voice needs is set up in m64_synth_note_on(); the
-     * hook exists so the sampled backend has somewhere to open its region. */
-    (void)s; (void)v; (void)c;
+    const m64_patch_t *p;
+
+    if (v->channel == MIDI64_DRUM_CHANNEL) {
+        /* A percussion key selects a drum, it does not name a pitch, so the
+         * kit's own pitch replaces the key and the voice is retuned. */
+        int32_t pitch;
+        p = m64_patch_for_drum(v->note, &pitch);
+        v->base_pitch_q8 = pitch;
+        update_pitch(s, v, c);
+    } else {
+        p = m64_patch_for_program(c->program);
+    }
+
+    v->bk.proc.table = table_for(s, p->shape, v->base_pitch_q8 >> 8);
+    v->bk.proc.noise_mix = p->noise_mix;
+    /* Seeding from the age counter rather than a constant stops every snare hit
+     * from being the identical waveform, which is audible as a machine-gun
+     * quality on fast rolls. Any non-zero seed works; an LFSR that reaches zero
+     * stays there. */
+    v->bk.proc.noise_state = 0x9e3779b9u ^ (v->age * 2654435761u);
+    if (v->bk.proc.noise_state == 0) v->bk.proc.noise_state = 1;
+
+    if (p->cutoff_hz > 0) {
+        /* One-pole corner: coeff = 2*pi*fc/sr, valid while fc is well under
+         * Nyquist. 205887 is 2*pi in Q15. */
+        int32_t coeff = (int32_t)(((int64_t)p->cutoff_hz * 205887) / s->samplerate);
+        if (coeff > M64_ONE_Q15) coeff = M64_ONE_Q15;
+        if (coeff < 1) coeff = 1;
+        v->bk.proc.lp_coeff = coeff;
+    } else {
+        v->bk.proc.lp_coeff = 0;
+    }
+
+    v->atk_ms     = p->attack_ms;
+    v->dec_ms     = p->decay_ms;
+    v->rel_ms     = p->release_ms;
+    v->sus_level  = p->sustain;
+    v->patch_gain = p->gain;
 }
 
 static void be_release(m64_synth_t *s, m64_voice_t *v) {
-    const m64_patch_t *p = (v->channel == MIDI64_DRUM_CHANNEL)
-                         ? m64_patch_for_drum(v->note, NULL)
-                         : m64_patch_for_program(v->bk.patch);
     if (v->stage != M64_ENV_IDLE && v->stage != M64_ENV_RELEASE)
-        env_enter(s, v, M64_ENV_RELEASE, p);
+        m64_env_enter(s, v, M64_ENV_RELEASE);
 }
 
 /** @brief 32-bit xorshift. Cheap, and its spectrum is flat enough for a
@@ -647,7 +664,7 @@ static void be_render(m64_synth_t *s, int32_t *out, int n) {
         if (v->stage == M64_ENV_IDLE) continue;
 
         int32_t e0 = v->env;
-        int32_t e1 = env_tick(s, v);
+        int32_t e1 = m64_env_tick(s, v);
 
         /* Gain is ramped per sample rather than held per block. A 2 ms attack
          * spans barely one block at 22 kHz, so a stepped envelope puts an
@@ -659,13 +676,13 @@ static void be_render(m64_synth_t *s, int32_t *out, int n) {
         int32_t dgl = (gl1 - gl0) / n;
         int32_t dgr = (gr1 - gr0) / n;
 
-        const int16_t *tab = v->bk.table;
+        const int16_t *tab = v->bk.proc.table;
         uint32_t ph  = v->phase;
         uint32_t inc = v->phase_inc;
-        uint32_t ns  = v->bk.noise_state;
-        int32_t  nm  = v->bk.noise_mix;
-        int32_t  lp  = v->bk.lp_state;
-        int32_t  lpc = v->bk.lp_coeff;
+        uint32_t ns  = v->bk.proc.noise_state;
+        int32_t  nm  = v->bk.proc.noise_mix;
+        int32_t  lp  = v->bk.proc.lp_state;
+        int32_t  lpc = v->bk.proc.lp_coeff;
         int32_t  gl  = gl0, gr = gr0;
 
         for (int k = 0; k < n; k++) {
@@ -692,8 +709,8 @@ static void be_render(m64_synth_t *s, int32_t *out, int n) {
         }
 
         v->phase = ph;
-        v->bk.noise_state = ns;
-        v->bk.lp_state = lp;
+        v->bk.proc.noise_state = ns;
+        v->bk.proc.lp_state = lp;
     }
 }
 
@@ -714,9 +731,9 @@ int m64_synth_init(m64_synth_t *s, int samplerate, const midi64_config_t *cfg) {
 
     switch (cfg ? cfg->synth : MIDI64_SYNTH_PROCEDURAL) {
         case MIDI64_SYNTH_BANK:
-            /* Not built yet. Falling back silently would ship a build that
-             * ignores the bank_path it was handed, so say no instead. */
-            return MIDI64_ERR_UNSUPPORTED;
+            if (!cfg->bank_path) return MIDI64_ERR_FORMAT;
+            s->be = &m64_backend_bank;
+            break;
         case MIDI64_SYNTH_PROCEDURAL:
         default:
             s->be = &m64_backend_procedural;

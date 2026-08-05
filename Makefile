@@ -16,7 +16,7 @@ N64_CFLAGS += -Iinclude -Isrc
 
 # The engine core. mixer_glue.c compiles to nothing off-target: its whole body
 # is inside #ifdef N64, so the same list works for both builds.
-CORE_SRC = src/midi64.c src/smf.c src/seq.c src/synth.c src/patches.c
+CORE_SRC = src/midi64.c src/smf.c src/seq.c src/synth.c src/patches.c src/bank.c
 N64_SRC  = $(CORE_SRC) src/mixer_glue.c demo/main.c
 N64_OBJS = $(N64_SRC:%.c=$(BUILD_DIR)/%.o)
 
@@ -35,8 +35,28 @@ all: midi64demo.z64
 # Spaces are also squeezed out of the packed names so the on-cart paths stay
 # easy to type. The rule is unconditional; mkdfs on 300 KB is not worth the
 # staleness tracking.
+# An instrument bank is packed only if you point SOUNDFONT at an .sf2:
+#
+#   make SOUNDFONT=~/soundfonts/Aspirin.sf2
+#
+# No soundfont is committed -- they are large, and several common ones are
+# hardware ROM dumps that are not redistributable whatever their filename
+# suggests. See docs/BANK.md. Without one the ROM still builds and plays
+# through the procedural synth.
+SOUNDFONT ?=
+BANK_GAIN ?= 1.8
+BANK_RATE ?= 22050
+BANK_BITS ?= 8
+
+.PHONY: bank
+bank:
+ifneq ($(SOUNDFONT),)
+	@mkdir -p $(FS_ROOT)
+	@python3 tools/mkbank.py "$(SOUNDFONT)" -o $(FS_ROOT)/bank.bank64 	    --rate $(BANK_RATE) --bits $(BANK_BITS) --gain $(BANK_GAIN)
+endif
+
 .PHONY: fsroot
-fsroot:
+fsroot: bank
 	@mkdir -p $(FS_ROOT)
 	@rm -f $(FS_ROOT)/*.mid
 	@count=0; \

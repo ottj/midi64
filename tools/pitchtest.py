@@ -34,15 +34,26 @@ def vlq(n):
     return bytes(out)
 
 
-def make_midi(program, note, ppqn=96, beats=8, detune_hack=0):
+def make_midi(program, note, ppqn=96, beats=8, detune_hack=0, bend_semitones=0.0):
     """One note, held for `beats` quarter notes, on a single track.
 
     detune_hack shifts the written note number without shifting the expected
     frequency, so --mutate can prove the FFT check actually rejects a bad pitch.
+
+    bend_semitones emits a pitch-bend before the note. This exists because its
+    absence hid a real bug for the whole life of the project: the sub-semitone
+    ratio table overflowed and every entry but the first was garbage, so any
+    bent note played at 1/4369 of its frequency. Unbent notes always index entry
+    0, so a test suite of unbent notes reported 10/10 while pitch bend was
+    completely broken. Bend range defaults to 2 semitones per GM.
     """
     trk = bytearray()
     trk += vlq(0) + bytes([0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20])   # 500000 us/qn
     trk += vlq(0) + bytes([0xC0, program])
+    if bend_semitones:
+        v = int(round(8192 + bend_semitones / 2.0 * 8192))
+        v = max(0, min(16383, v))
+        trk += vlq(0) + bytes([0xE0, v & 0x7F, (v >> 7) & 0x7F])
     trk += vlq(0) + bytes([0x90, (note + detune_hack) & 0x7F, 100])
     trk += vlq(ppqn * beats) + bytes([0x80, (note + detune_hack) & 0x7F, 0])
     trk += vlq(0) + bytes([0xFF, 0x2F, 0x00])
@@ -102,17 +113,26 @@ def analyse(mono, expected_hz):
 
 
 CASES = [
-    # program, note, name
-    (80, 21,  "Square Lead A0"),
-    (80, 45,  "Square Lead A2"),
-    (80, 69,  "Square Lead A4"),
-    (80, 93,  "Square Lead A6"),
-    (81, 69,  "Saw Lead A4"),
-    (81, 96,  "Saw Lead C7"),
-    (73, 69,  "Flute A4"),
-    (48, 60,  "Strings C4"),
-    (33, 28,  "Bass E1"),
-    (80, 108, "Square Lead C8"),
+    # program, note, name, bend in semitones
+    (80, 21,  "Square Lead A0",      0.0),
+    (80, 45,  "Square Lead A2",      0.0),
+    (80, 69,  "Square Lead A4",      0.0),
+    (80, 93,  "Square Lead A6",      0.0),
+    (81, 69,  "Saw Lead A4",         0.0),
+    (81, 96,  "Saw Lead C7",         0.0),
+    (73, 69,  "Flute A4",            0.0),
+    (48, 60,  "Strings C4",          0.0),
+    (33, 28,  "Bass E1",             0.0),
+    (80, 108, "Square Lead C8",      0.0),
+    # Bent notes exercise the sub-semitone ratio table, which unbent notes
+    # never touch. Fractional bends are the point: +2.0 lands back on an exact
+    # semitone and would pass even with the table broken.
+    (80, 69,  "Square A4 bend +2",   2.0),
+    (80, 69,  "Square A4 bend -2",  -2.0),
+    (80, 69,  "Square A4 bend +0.5", 0.5),
+    (80, 69,  "Square A4 bend -1.5",-1.5),
+    (81, 60,  "Saw C4 bend +1.25",   1.25),
+    (48, 72,  "Strings C5 bend -0.75", -0.75),
 ]
 
 
@@ -129,14 +149,15 @@ def main():
     print(f"{'case':<22} {'expected':>9} {'measured':>9} {'err':>8}  {'alias':>8}")
     print("-" * 62)
 
-    for program, note, name in CASES:
-        expected = 440.0 * 2 ** ((note - 69) / 12.0)
+    for program, note, name, bend in CASES:
+        expected = 440.0 * 2 ** ((note - 69 + bend) / 12.0)
         mid = os.path.join(tmp, "t.mid")
         wav = os.path.join(tmp, "t.wav")
         # --mutate writes a note one semitone off while still expecting the
         # original frequency. If the check is real, every case must go red.
         with open(mid, "wb") as f:
-            f.write(make_midi(program, note, detune_hack=1 if mutate else 0))
+            f.write(make_midi(program, note, detune_hack=1 if mutate else 0,
+                              bend_semitones=bend))
 
         subprocess.run([render, mid, wav, "-r", str(SR), "-s", "4"],
                        check=True, stdout=subprocess.DEVNULL)

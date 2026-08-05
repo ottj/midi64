@@ -133,14 +133,37 @@ typedef struct m64_voice_s {
     int32_t  env_target;    /**< Level the current stage is heading for, Q15 */
     int32_t  gain_l, gain_r;/**< Post-pan, post-velocity gains, Q15 */
 
-    /* backend-private */
-    struct {
-        const int16_t *table;    /**< Selected mipmap level of the selected shape */
-        uint32_t noise_state;    /**< LFSR, non-zero when the voice uses noise */
-        int32_t  noise_mix;      /**< Q15 blend of noise into the tonal output */
-        int32_t  lp_state;       /**< One-pole low-pass memory */
-        int32_t  lp_coeff;       /**< One-pole low-pass coefficient, Q15 */
-        uint8_t  patch;          /**< Index into the patch table, kept for re-trigger */
+    /* Envelope shape, copied in at note-on by whichever backend owns the voice.
+     *
+     * These used to be read back out of the procedural patch table on every
+     * control block, which was both a per-voice table lookup in the hot path
+     * and a hard dependency on that table -- a sampled voice's envelope comes
+     * from its SF2 region and has no patch to look up. Storing the four
+     * numbers on the voice makes the envelope code backend-agnostic. */
+    uint16_t atk_ms, dec_ms, rel_ms;
+    int32_t  sus_level;     /**< Q15 level held while the key is down */
+    int32_t  patch_gain;    /**< Q15 per-voice trim. The procedural backend uses
+                             *   it to balance shapes of unequal power; the bank
+                             *   backend uses it for the region's attenuation. */
+
+    /* backend-private. The sequencer never looks inside; only the backend that
+     * started the voice may touch its arm of this union. */
+    union {
+        struct {
+            const int16_t *table;/**< Selected mipmap level of the selected shape */
+            uint32_t noise_state;/**< LFSR, non-zero when the voice uses noise */
+            int32_t  noise_mix;  /**< Q15 blend of noise into the tonal output */
+            int32_t  lp_state;   /**< One-pole low-pass memory */
+            int32_t  lp_coeff;   /**< One-pole low-pass coefficient, Q15 */
+        } proc;
+        struct {
+            const void *pcm;     /**< First byte of this sample within the pool */
+            uint32_t length;     /**< Frames in the sample */
+            uint32_t loop_start; /**< Loop start, in frames */
+            uint32_t loop_end;   /**< Loop end, in frames; 0 disables looping */
+            uint64_t pos;        /**< Playback position, Q32 fixed point */
+            uint64_t step;       /**< Position increment per output frame, Q32 */
+        } bank;
     } bk;
 } m64_voice_t;
 
@@ -200,6 +223,9 @@ struct m64_synth_s {
     /* Procedural backend tables. Allocated only by that backend. */
     int16_t     *wt;          /**< M64_WT_SHAPES * M64_WT_LEVELS * M64_WT_LEN */
     int16_t     *sine;        /**< M64_WT_LEN, also the generator for the rest */
+
+    /* Sampled backend state. Allocated only by that backend. */
+    struct m64_bank_s *bank;
 };
 
 /* ---------------------------------------------------------------- internals */
@@ -247,8 +273,22 @@ int  m64_synth_active(const m64_synth_t *s);
 /** Q32 phase increment for a pitch given in 1/256ths of a semitone. */
 uint32_t m64_pitch_to_inc(const m64_synth_t *s, int32_t pitch_q8);
 
+/**
+ * @brief Enter an envelope stage, taking its shape from the voice.
+ *
+ * Shared with the sampled backend, whose envelopes come from SF2 regions rather
+ * than from the procedural patch table.
+ */
+void    m64_env_enter(m64_synth_t *s, m64_voice_t *v, m64_env_stage_t st);
+/** Advance one voice's envelope by a control block; returns the end level. */
+int32_t m64_env_tick(m64_synth_t *s, m64_voice_t *v);
+
 /* Backends */
 extern const m64_backend_t m64_backend_procedural;
+extern const m64_backend_t m64_backend_bank;
+
+/** Name stored in the loaded bank, or "" when the procedural backend is active. */
+const char *m64_bank_name(const m64_synth_t *s);
 
 /* patches.c -- GM program and drum key mappings, see that file's header. */
 

@@ -67,15 +67,17 @@ files must be refused rather than crash; and [tools/pitchtest.py](tools/pitchtes
 measure every test note within 5 cents of where it belongs.
 
 That last one runs `--mutate` first, which writes each test note a semitone off while still
-expecting the original frequency. If the check does not go red for all 10 cases, the suite fails
-on the grounds that a pitch test which cannot fail is not a pitch test.
+expecting the original frequency. If the check does not go red for every case, the suite fails on
+the grounds that a pitch test which cannot fail is not a pitch test. Six of the cases bend the
+note, because their absence hid a real bug for the whole life of the project — see
+[docs/PERF.md](docs/PERF.md).
 
 Current status on the 28-song reference corpus:
 
 ```
 == corpus: 28 files ==      ok: all parsed, none clipped, none left voices stuck
 == malformed input ==       ok: garbage / truncated / empty / SMPTE all rejected cleanly
-== pitch ==                 ok: mutation went red as required; 10/10 within 5 cents
+== pitch ==                 ok: mutation went red as required; 16/16 within 5 cents
 == wavetable cache ==       ok: repeat init 696x cheaper (0.50 ms -> 0.0007 ms)
 PASS
 ```
@@ -99,7 +101,7 @@ Measured, not estimated. Reproduce with `./build/render <song> /dev/null --stats
 | Voices | 32 max; the corpus peaks at 28 sounding, against 15 simultaneous *notes* — the rest are release tails |
 | Table init | 0.64 ms on host / 614 ms in ares, once per sample rate; repeat opens are ~1 µs |
 | Host throughput | 1412x realtime at 22050 Hz on the densest song |
-| ROM `.text` | 183 KB for the demo including libdragon |
+| ROM `.text` | 188 KB for the demo including libdragon; the ROM is 475 KB, or 2.6 MB with a bank |
 
 In **ares** at 22050 Hz, `mixer_try_play()` takes **20–30% of wall clock** on a typical song, 10%
 on the sparsest and 50–60% on the densest, with clean audio throughout. That is an emulator
@@ -116,7 +118,7 @@ off. [docs/PERF.md](docs/PERF.md) has the levers if it lands too high.
 
 ```
 D-pad   select song      A  play      B  stop
-Start   pause/resume     L/R  volume
+Start   pause/resume     L/R  volume     Z  switch synth
 ```
 
 It reports position, live voice count and the mix cost per frame. The display is a text console
@@ -143,9 +145,27 @@ arrangement sounds detuned. Measured alias floor is −40 dB at C8 and −55 dB 
 
 **The synth sits behind a vtable.** `m64_backend_t` in
 [src/midi64_internal.h](src/midi64_internal.h) splits "which voice plays what" (the sequencer's
-job) from "how that voice makes sound". `MIDI64_SYNTH_BANK` is reserved for a sampled backend
-reading a converted SoundFont; it currently returns `MIDI64_ERR_UNSUPPORTED` rather than silently
-falling back, so a build handed a `bank_path` it cannot honour says so.
+job) from "how that voice makes sound". Two backends implement it: the procedural one above, and
+a sampled one reading a SoundFont converted to `.bank64`.
+
+## SoundFonts
+
+```sh
+tools/sf2info.py foo.sf2                        # what would this cost?
+make SOUNDFONT=path/to/foo.sf2                  # pack a bank into the demo ROM
+```
+
+Then press **Z** in the demo to switch synths on the fly. Format, measured costs and licensing
+caveats are in [docs/BANK.md](docs/BANK.md).
+
+No soundfont is committed: they are large, and several widely circulated ones are hardware ROM
+dumps that are not redistributable whatever the filename says. Without one the ROM still builds
+and plays procedurally.
+
+Worth saying plainly: **sampled is not automatically better.** Against the reference corpus, which
+is synth-flavoured game music, a correct and level-matched full-GM font still reads as a General
+MIDI rendition rather than as game music. Which backend suits depends on the repertoire, which is
+why both exist and can be switched at runtime.
 
 ## License
 

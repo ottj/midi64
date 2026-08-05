@@ -13,6 +13,7 @@
  *   B               stop
  *   Start           pause / resume
  *   L / R           master volume down / up
+ *   Z               switch synth: procedural <-> sampled bank
  *
  * SPDX-License-Identifier: MIT
  */
@@ -41,6 +42,12 @@ static int   num_songs = 0;
 static midi64_song_t   song;
 static midi64_player_t player;
 static bool song_open = false;
+
+/* Which synth the next play_song() will use. Switching re-opens the current
+ * song, because a player owns its backend for its whole life -- swapping mid
+ * playback would mean rebuilding every sounding voice from a different source. */
+static bool use_bank = false;
+static bool bank_available = false;
 
 /** @brief Time spent inside mixer_try_play(), summed over a wall-clock window.
  *
@@ -84,6 +91,7 @@ static void stop_song(void) {
     song_open = false;
 }
 
+static const char *play_song(int idx);
 static const char *play_song(int idx) {
     stop_song();
 
@@ -91,8 +99,8 @@ static const char *play_song(int idx) {
     if (err != MIDI64_OK) return "load failed";
 
     midi64_config_t cfg = {
-        .synth = MIDI64_SYNTH_PROCEDURAL,
-        .bank_path = NULL,
+        .synth = use_bank ? MIDI64_SYNTH_BANK : MIDI64_SYNTH_PROCEDURAL,
+        .bank_path = use_bank ? "rom:/bank.bank64" : NULL,
         .loop = true,
         .master_volume = 0,      /* 0 selects the library default */
     };
@@ -100,6 +108,9 @@ static const char *play_song(int idx) {
     err = midi64_player_init(&player, &song, SAMPLERATE, &cfg);
     if (err != MIDI64_OK) {
         midi64_song_close(&song);
+        /* Fall back rather than go silent: a missing or bad bank should cost
+         * the timbre, not the music. */
+        if (use_bank) { use_bank = false; return play_song(idx); }
         return "player init failed";
     }
 
@@ -122,6 +133,12 @@ int main(void) {
     mixer_init(MIXER_CHANNELS);
 
     scan_songs();
+
+    /* Probe for a bank once, so the UI can say whether Z will do anything. */
+    {
+        FILE *bf = fopen("rom:/bank.bank64", "rb");
+        if (bf) { bank_available = true; fclose(bf); }
+    }
 
     /* Build the oscillator tables here rather than letting the first
      * midi64_player_init() do it. Otherwise the whole ~90 KB build lands on the
@@ -172,7 +189,7 @@ int main(void) {
             /* Any input redraws immediately, so the UI still feels instant
              * despite the 10 Hz refresh. */
             if (pressed.d_up || pressed.d_down || pressed.a || pressed.b ||
-                pressed.start || pressed.l || pressed.r) dirty = true;
+                pressed.start || pressed.l || pressed.r || pressed.z) dirty = true;
 
             if (pressed.d_up)   sel = (sel - 1 + num_songs) % num_songs;
             if (pressed.d_down) sel = (sel + 1) % num_songs;
@@ -186,6 +203,11 @@ int main(void) {
                 paused = !paused;
                 midi64_player_set_paused(&player, paused);
                 status = paused ? "paused" : "playing";
+            }
+            if (pressed.z && bank_available) {
+                use_bank = !use_bank;
+                if (song_open) { play_song(sel); status = "playing"; paused = false; }
+                dirty = true;
             }
             if (pressed.l || pressed.r) {
                 volume += pressed.r ? 2048 : -2048;
@@ -206,7 +228,10 @@ int main(void) {
         console_clear();
         printf("midi64 demo -- %d songs, %d Hz, tables built in %lu ms\n",
                num_songs, SAMPLERATE, (unsigned long)prep_ms);
-        printf("dpad select   A play   B stop   Start pause   L/R volume\n\n");
+        printf("dpad select  A play  B stop  Start pause  L/R vol  Z synth\n");
+        printf("synth: %-10s %s\n\n",
+               use_bank ? "SAMPLED" : "procedural",
+               bank_available ? "" : "(no rom:/bank.bank64 -- Z disabled)");
 
         /* A window around the selection rather than the whole list: the console
          * is 25 lines and the corpus is 28 songs. */

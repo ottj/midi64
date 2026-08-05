@@ -69,7 +69,8 @@ int main(int argc, char **argv) {
             "  -v vol      master volume, 32768 = unity (default: the library's)\n"
             "  --stats     report peak level and voice usage on stderr\n"
             "  --bench     report init cost and realtime factor\n"
-            "  --reinit N  open N players in a row to exercise the wavetable cache\n",
+            "  --reinit N  open N players in a row to exercise the wavetable cache\n"
+            "  --bank F    render through a .bank64 instead of the procedural synth\n",
             argv[0]);
         return 2;
     }
@@ -84,6 +85,7 @@ int main(int argc, char **argv) {
     int stats = 0;
     int bench = 0;
     int reinit = 0;
+    const char *bank = NULL;
     double t_init = 0, t_render = 0;
 
     for (int i = 3; i < argc; i++) {
@@ -92,6 +94,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-v") && i + 1 < argc) volume = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--stats"))            stats = 1;
         else if (!strcmp(argv[i], "--bench"))            bench = 1;
+        else if (!strcmp(argv[i], "--bank") && i + 1 < argc)   bank = argv[++i];
         else if (!strcmp(argv[i], "--reinit") && i + 1 < argc) reinit = atoi(argv[++i]);
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
     }
@@ -114,8 +117,8 @@ int main(int argc, char **argv) {
     }
 
     midi64_config_t cfg = {
-        .synth = MIDI64_SYNTH_PROCEDURAL,
-        .bank_path = NULL,
+        .synth = bank ? MIDI64_SYNTH_BANK : MIDI64_SYNTH_PROCEDURAL,
+        .bank_path = bank,
         .loop = false,
         .master_volume = volume,
     };
