@@ -6,16 +6,17 @@ Every number here says how it was obtained. Where there is no measurement, it sa
 
 | What | Bytes | Notes |
 |---|---|---|
-| Wavetables | 92,160 | 5 shapes x 9 octave bands x 1024 samples x int16. **Shared** by every player at a given sample rate. |
+| Wavetables | 71,680 | 5 shapes x 7 octave bands x 1024 samples x int16. **Shared** by every player at a given sample rate. |
 | Table build scratch | 8,192 | `static int64_t acc[1024]` in `build_table()`, init only. |
 | `m64_synth_t` | ~1,400 | 32 voices x ~40 bytes, plus 128+256 entries of pitch table. |
 | `m64_seq_t` | ~200 + 24/track | Track cursors, 16 channels of controller state. |
 | Song image | file size | Held whole; largest in the reference corpus is 21 KB. |
 
 The wavetables dominate and are shared, so a second simultaneous song costs about 1.6 KB plus its
-file, not 94 KB.
+file, not 73 KB.
 
-`midi64_synth_free_tables()` returns the 90 KB, and is a no-op while any player is alive.
+`midi64_synth_free_tables()` returns the 70 KB, and is a no-op while any player is alive.
+`midi64_synth_prepare()` builds them up front so the cost does not land on the first note.
 
 ## Table generation
 
@@ -23,19 +24,23 @@ Built once per sample rate, on the first `midi64_player_init()` at that rate.
 
 ```
 $ ./build/render testdata/01.mid /dev/null --reinit 8
-reinit x8: first 3.10 ms, last 0.001 ms (3103x cheaper)
+reinit x8: first 0.50 ms, repeats avg 0.0007 ms (696x cheaper)
 ```
 
 Host figures (Apple Silicon). The first init builds; every later one at the same rate takes the
-cached tables. `tools/hosttest.sh` asserts the ratio stays above 50x, because this regressed once:
+cached tables. The repeats are timed as an aggregate rather than individually: once the cache got
+fast enough a single repeat cost under 0.5 us, which rounded to zero and made the ratio divide by
+zero, so the check failed because the thing it measures had become too fast to measure.
+
+`tools/hosttest.sh` asserts the ratio stays above 50x, because this regressed once:
 the cache was originally gated on `refcount > 0`, which only helps players that overlap in time.
 The case that actually matters is the opposite — close song A, open song B — and that path drops
 the count to zero in between, so the tables were rebuilt on every single track change. It still
 worked, just 500x slower on the one path a menu uses.
 
-Cost is dominated by additive synthesis of the lowest octave bands, which is why `MAX_HARMONICS`
-is capped at 256 in `src/synth.c`. Nyquist over the 8 Hz fundamental of band 0 would otherwise
-allow 1300-odd harmonics, and the difference above 256 against a 1/k rolloff is inaudible.
+Cost is dominated by additive synthesis of the lowest octave bands, which is why the mipmap starts
+at `M64_WT_BASE_NOTE` (24) rather than note 0, and why `MAX_HARMONICS` caps at 256. See "The 3.1
+second table build" below for what those two limits are worth in measured time.
 
 ## Render throughput
 
@@ -122,7 +127,8 @@ over elapsed wall clock.
 
 ## On hardware — not yet measured
 
-**There is no VR4300 number in this document because none has been taken.**
+**There is no VR4300 number in this document because none has been taken.** The ares figures above
+are the closest thing, and ares is not an N64.
 
 The host figure does not translate. A 93 MHz VR4300 against a multi-GHz out-of-order core differs
 by far more than the clock ratio, and the gap is not a constant: this workload is a tight
@@ -139,10 +145,10 @@ of an ares run measures ares, not an N64.
 where `midi64_player_render()` actually runs — and prints:
 
 ```
-mix cost: avg X.X%  peak Y.Y% of a 60Hz frame
+cpu: N.N% of wall clock is audio   (peak burst M.M% of a 60Hz frame)
 ```
 
-as a percentage of `TICKS_PER_SECOND / 60`. Run it on an M64 or a flashcart, play the densest
+Run it on an M64 or a flashcart, play the densest
 song in the corpus (`01. Battle Theme`, 28 voices), and read it off. Anything approaching 100%
 means the engine cannot keep up and audio will stutter.
 

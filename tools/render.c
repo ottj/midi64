@@ -124,20 +124,27 @@ int main(int argc, char **argv) {
      * build_wavetables() is not working and every song change on hardware pays
      * a table rebuild. */
     if (reinit > 1) {
-        double first = 0, last = 0;
+        /* The repeats are timed as an aggregate, not individually.
+         *
+         * Timing one cached init and dividing stopped working once the cache
+         * got fast enough: a single repeat now costs under 0.5 us, which
+         * rounded to exactly zero and made the ratio divide by zero. The test
+         * then reported "0x cheaper" and failed -- for the thing it measures
+         * having become too fast to measure. Summing them keeps the quantity
+         * well above clock resolution however fast one of them gets. */
+        double first = 0, rest = 0;
         for (int i = 0; i < reinit; i++) {
             midi64_player_t tmp;
             double a = now_sec();
             int e = midi64_player_init(&tmp, &song, rate, &cfg);
             double b = now_sec() - a;
             if (e != MIDI64_OK) { fprintf(stderr, "reinit %d: %s\n", i, errstr(e)); break; }
-            if (i == 0) first = b;
-            last = b;
+            if (i == 0) first = b; else rest += b;
             midi64_player_close(&tmp);
         }
-        printf("%-40s reinit x%d: first %.2f ms, last %.3f ms (%.0fx cheaper)\n",
-               in, reinit, first * 1000, last * 1000,
-               last > 0 ? first / last : 0.0);
+        double avg = reinit > 1 ? rest / (reinit - 1) : 0;
+        printf("%-40s reinit x%d: first %.2f ms, repeats avg %.4f ms (%.0fx cheaper)\n",
+               in, reinit, first * 1000, avg * 1000, avg > 0 ? first / avg : 999999.0);
         midi64_song_close(&song);
         return 0;
     }

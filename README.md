@@ -5,7 +5,7 @@ Standard MIDI File playback for the Nintendo 64, built on [libdragon](https://gi
 midi64 parses an `.mid` file and synthesises it in software, presenting itself to libdragon's
 mixer as a single stereo `waveform_t`. A 32-note chord costs the same one mixer channel as a
 single note. There is no soundfont and no sample data: the oscillator tables are generated at
-init, so the whole thing is about 90 KB of RAM and no ROM assets at all.
+init, so the whole thing is about 70 KB of RAM and no ROM assets at all.
 
 ```c
 #include <midi64.h>
@@ -76,7 +76,7 @@ Current status on the 28-song reference corpus:
 == corpus: 28 files ==      ok: all parsed, none clipped, none left voices stuck
 == malformed input ==       ok: garbage / truncated / empty / SMPTE all rejected cleanly
 == pitch ==                 ok: mutation went red as required; 10/10 within 5 cents
-== wavetable cache ==       ok: repeat init 3103x cheaper (3.10 ms -> 0.001 ms)
+== wavetable cache ==       ok: repeat init 696x cheaper (0.50 ms -> 0.0007 ms)
 PASS
 ```
 
@@ -94,10 +94,10 @@ Measured, not estimated. Reproduce with `./build/render <song> /dev/null --stats
 
 | | |
 |---|---|
-| Wavetables | 92,160 bytes (5 shapes x 9 octave bands x 1024 x int16), shared by all players at one rate |
+| Wavetables | 71,680 bytes (5 shapes x 7 octave bands x 1024 x int16), shared by all players at one rate |
 | Per player | ~1.5 KB, plus the song file held whole in RAM (21 KB is the largest in the corpus) |
 | Voices | 32 max; the corpus peaks at 28 sounding, against 15 simultaneous *notes* — the rest are release tails |
-| Table init | 3.1 ms on host, once per sample rate; repeat opens are ~1 µs |
+| Table init | 0.64 ms on host / 614 ms in ares, once per sample rate; repeat opens are ~1 µs |
 | Host throughput | 1412x realtime at 22050 Hz on the densest song |
 | ROM `.text` | 183 KB for the demo including libdragon |
 
