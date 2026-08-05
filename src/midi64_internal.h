@@ -34,11 +34,23 @@
 #define M64_WT_LEN          (1 << M64_WT_BITS)
 #define M64_WT_SHIFT        (32 - M64_WT_BITS)
 
-/** @brief Band-limited mipmap levels. Level n covers one octave; level 0 is the
- *  lowest-pitched and richest. Nine levels span MIDI notes 0..127 with room to
- *  spare, and the top levels degenerate to near-sine, which is what a properly
- *  band-limited saw *should* look like up there. */
-#define M64_WT_LEVELS       9
+/** @brief Lowest MIDI note the mipmap is built for.
+ *
+ * Notes below this read level 0, which is band-limited for note 35 and so is
+ * *more* band-limited than they strictly need -- duller, never aliased, which
+ * is the safe direction to err.
+ *
+ * 24 is C1, 32.7 Hz. Below it a fundamental stops reading as pitch, and the
+ * reference corpus never goes there (measured: its melodic range is 24..102).
+ * Building bands for notes 0..23 meant two extra levels pinned at the 256
+ * harmonic cap, which was 59% of the entire table build cost. */
+#define M64_WT_BASE_NOTE    24
+
+/** @brief Band-limited mipmap levels. Level n covers one octave starting at
+ *  M64_WT_BASE_NOTE; the last level absorbs everything up to note 127 and
+ *  degenerates to near-sine, which is what a properly band-limited saw *should*
+ *  look like up there. */
+#define M64_WT_LEVELS       7
 
 /** @brief Frames rendered between envelope/LFO/pan updates.
  *

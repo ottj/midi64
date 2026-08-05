@@ -101,10 +101,14 @@ Measured, not estimated. Reproduce with `./build/render <song> /dev/null --stats
 | Host throughput | 1412x realtime at 22050 Hz on the densest song |
 | ROM `.text` | 183 KB for the demo including libdragon |
 
-**The on-hardware CPU cost is not measured yet.** The demo ROM prints it — `mix cost: avg X% peak
-Y% of a 60Hz frame`, timed around `mixer_try_play()`, which is where the synth actually runs. Run
-`midi64demo.z64` on an M64 or a flashcart and read it off. See [docs/PERF.md](docs/PERF.md) for
-why the host figure above does not translate and why ares would not settle it either.
+In **ares** at 22050 Hz, `mixer_try_play()` takes **20–30% of wall clock** on a typical song, 10%
+on the sparsest and 50–60% on the densest, with clean audio throughout. That is an emulator
+figure, not an N64 one — ares' VR4300 is not cycle-accurate, so it shows the engine runs and how
+it scales with voice count, not what an M64 costs.
+
+**The on-hardware number is still not measured.** `midi64demo.z64` times itself around
+`mixer_try_play()` and prints the share of wall clock; run it on an M64 or a flashcart and read it
+off. [docs/PERF.md](docs/PERF.md) has the levers if it lands too high.
 
 ## Demo ROM
 

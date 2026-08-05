@@ -107,15 +107,18 @@ uint32_t m64_pitch_to_inc(const m64_synth_t *s, int32_t pitch_q8) {
  * from dominating init -- see docs/PERF.md for the measurement. */
 #define MAX_HARMONICS  256
 
-/** @brief Which mipmap level a note reads from. One level per octave. */
+/** @brief Which mipmap level a note reads from. One level per octave, starting
+ *  at M64_WT_BASE_NOTE; anything below that clamps to level 0. */
 static inline int level_for_note(int note) {
-    int l = note / 12;
-    return (l >= M64_WT_LEVELS) ? M64_WT_LEVELS - 1 : (l < 0 ? 0 : l);
+    int l = (note - M64_WT_BASE_NOTE) / 12;
+    if (l < 0) l = 0;
+    return (l >= M64_WT_LEVELS) ? M64_WT_LEVELS - 1 : l;
 }
 
 /** @brief Highest harmonic that stays under Nyquist for every note in a level. */
 static int harmonics_for_level(const m64_synth_t *s, int level) {
-    int top_note = (level == M64_WT_LEVELS - 1) ? 127 : (level * 12 + 11);
+    int top_note = (level == M64_WT_LEVELS - 1)
+                 ? 127 : (M64_WT_BASE_NOTE + level * 12 + 11);
     uint32_t f_q16 = note_freq_q16(top_note);
     if (f_q16 == 0) return 1;
     /* nyquist / f, both Q16, so the shift cancels */
@@ -161,8 +164,23 @@ static int32_t harmonic_amp(int shape, int k) {
     }
 }
 
-/** @brief Additively synthesise one band-limited table. */
-static void build_table(int16_t *dst, int shape, int nharm) {
+/**
+ * @brief Additively synthesise one band-limited table.
+ *
+ * @p sinq30 is a precomputed one-period sine in Q30, M64_WT_LEN entries.
+ *
+ * The phase step for harmonic k is (2^32 / M64_WT_LEN) * k, which for a
+ * power-of-two table is exactly 2^22 * k -- so every phase this loop visits is
+ * a multiple of 2^22 and the sine argument only ever takes M64_WT_LEN distinct
+ * values. Indexing a table is therefore not an approximation of calling
+ * sin_q30() here, it is the identical result.
+ *
+ * The first version called sin_q30() in the inner loop: ~2.4 million polynomial
+ * evaluations of five 64-bit multiplies each, which measured 3.1 SECONDS to
+ * build the full set in ares. The table reduces that to M64_WT_LEN evaluations
+ * total, done once by the caller.
+ */
+static void build_table(int16_t *dst, int shape, int nharm, const int32_t *sinq30) {
     static int64_t acc[M64_WT_LEN];   /* 8 KB, init-only; the alternative is a
                                        * malloc that can fail after the caller
                                        * has already committed to this level. */
@@ -171,12 +189,12 @@ static void build_table(int16_t *dst, int shape, int nharm) {
     for (int k = 1; k <= nharm; k++) {
         int32_t amp = harmonic_amp(shape, k);
         if (amp == 0) continue;
-        /* Phase step for harmonic k over one table period. */
-        uint32_t step = (uint32_t)((0x100000000ULL / M64_WT_LEN) * (uint32_t)k);
-        uint32_t ph = 0;
+        /* Walking the index by k and masking is the same sequence the phase
+         * accumulator produced, without the accumulator. */
+        int idx = 0;
         for (int i = 0; i < M64_WT_LEN; i++) {
-            acc[i] += ((int64_t)sin_q30(ph) * amp) >> 16;
-            ph += step;
+            acc[i] += ((int64_t)sinq30[idx] * amp) >> 16;
+            idx = (idx + k) & (M64_WT_LEN - 1);
         }
     }
 
@@ -235,6 +253,14 @@ static int build_wavetables(m64_synth_t *s) {
     s->wt = malloc(n * sizeof(int16_t));
     if (!s->wt) return MIDI64_ERR_NOMEM;
 
+    /* One period of sine in Q30, the generator for every table below. Built
+     * with M64_WT_LEN polynomial evaluations instead of the ~2.4 million the
+     * inner loops would otherwise perform. Static rather than on the stack:
+     * 4 KB is more than libdragon's default stack wants to give up. */
+    static int32_t sinq30[M64_WT_LEN];
+    for (int i = 0; i < M64_WT_LEN; i++)
+        sinq30[i] = sin_q30((uint32_t)i << M64_WT_SHIFT);
+
     for (int shape = 0; shape < M64_WT_SHAPES; shape++) {
         for (int lvl = 0; lvl < M64_WT_LEVELS; lvl++) {
             int nharm = harmonics_for_level(s, lvl);
@@ -247,7 +273,7 @@ static int build_wavetables(m64_synth_t *s) {
                 continue;
             }
             build_table(&s->wt[((size_t)shape * M64_WT_LEVELS + lvl) * M64_WT_LEN],
-                        shape, nharm);
+                        shape, nharm, sinq30);
         }
     }
     s->sine = &s->wt[(size_t)M64_SHAPE_SINE * M64_WT_LEVELS * M64_WT_LEN];
