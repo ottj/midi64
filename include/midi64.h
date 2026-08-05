@@ -189,6 +189,24 @@ uint32_t midi64_player_position_ms(const midi64_player_t *p);
 int  midi64_player_active_voices(const midi64_player_t *p);
 
 /**
+ * @brief Build the shared oscillator tables ahead of time.
+ *
+ * The procedural synth needs ~90 KB of band-limited wavetables before it can
+ * make a sound. They are built on the first midi64_player_init() at a given
+ * sample rate, which puts the entire cost on whatever moment the user pressed
+ * play -- a visible stall of hundreds of milliseconds on hardware.
+ *
+ * Call this once at boot, or behind a loading screen, with the same sample rate
+ * you will pass to midi64_player_init(). Every player at that rate then starts
+ * in microseconds. Calling it twice for the same rate is nearly free.
+ *
+ * @param samplerate  Must match what you later pass to midi64_player_init();
+ *                    a different rate rebuilds and this call is wasted.
+ * @return MIDI64_OK, or MIDI64_ERR_NOMEM.
+ */
+int  midi64_synth_prepare(int samplerate);
+
+/**
  * @brief Free the shared oscillator tables once no player is using them.
  *
  * The procedural synth's ~90 KB of band-limited wavetables depend only on the

@@ -40,14 +40,16 @@ static midi64_song_t   song;
 static midi64_player_t player;
 static bool song_open = false;
 
-/** @brief Rolling average of the time mixer_try_play() spends per frame.
+/** @brief Time spent inside mixer_try_play(), summed over a wall-clock window.
  *
  * That call is where midi64_player_render() actually runs, so this is the
- * engine's cost and nothing else. Reported as a percentage of a 60 Hz frame,
- * because "3.4 ms" means less to a caller than "20% of your frame budget". */
+ * engine's cost and nothing else. It is reported as a share of elapsed time
+ * rather than per call, because most calls do nothing -- the mixer only
+ * synthesises when an audio buffer has drained. */
 static uint64_t mix_ticks_total = 0;
 static uint32_t mix_frames = 0;
 static uint32_t mix_ticks_peak = 0;
+static uint32_t stat_start = 0;
 
 static void scan_songs(void) {
     dir_t d;
@@ -100,7 +102,9 @@ static const char *play_song(int idx) {
     }
 
     song_open = true;
-    mix_ticks_total = mix_frames = mix_ticks_peak = 0;
+    mix_ticks_total = 0;
+    mix_frames = mix_ticks_peak = 0;
+    stat_start = get_ticks();
     midi64_mixer_play(&player, MUSIC_CHANNEL);
     return NULL;
 }
@@ -112,23 +116,62 @@ int main(void) {
 
     dfs_init(DFS_DEFAULT_LOCATION);
 
-    /* Wavetable generation happens inside midi64_player_init(), not here, so
-     * time it around the first song rather than at boot. */
     audio_init(SAMPLERATE, AUDIO_BUFFERS);
     mixer_init(MIXER_CHANNELS);
 
     scan_songs();
+
+    /* Build the oscillator tables here rather than letting the first
+     * midi64_player_init() do it. Otherwise the whole ~90 KB build lands on the
+     * frame where the user pressed A, which on hardware is a visible stall.
+     * This is the pattern to copy into a real project: do it behind whatever
+     * loading screen you already have. */
+    console_clear();
+    printf("\n\n    midi64 -- building oscillator tables...\n");
+    console_render();
+    uint32_t prep0 = get_ticks();
+    midi64_synth_prepare(SAMPLERATE);
+    uint32_t prep_ms = (uint32_t)TIMER_MICROS(get_ticks() - prep0) / 1000;
 
     int sel = 0;
     int volume = 16384;
     const char *status = num_songs ? "ready" : "no .mid files in rom:/";
     bool paused = false;
 
+    /* The console redraws at UI_HZ, not once per loop.
+     *
+     * console_render() software-draws the entire 640x240 text screen and then
+     * blocks in display_get() waiting for a buffer. Doing that every iteration,
+     * on top of a mixer_try_play() that can cost half a frame, made frames land
+     * at an irregular rate -- which looks exactly like a double-buffering bug
+     * and is not one. The mixer has to be pumped as often as possible; the
+     * display does not need to move faster than the eye. */
+    #define UI_HZ 10
+    uint32_t next_ui = 0;
+    bool dirty = true;
+
     while (1) {
         joypad_poll();
         joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1);
 
+        /* Pump the mixer first and every single iteration. Everything below is
+         * throttled; this is not. */
+        uint32_t t0 = get_ticks();
+        mixer_try_play();
+        uint32_t dt = get_ticks() - t0;
+
+        mix_ticks_total += dt;
+        mix_frames++;
+        if (dt > mix_ticks_peak) mix_ticks_peak = dt;
+        /* The stat window is closed below on elapsed time, not on a call count:
+         * how many times this loop spun says nothing about how long it took. */
+
         if (num_songs > 0) {
+            /* Any input redraws immediately, so the UI still feels instant
+             * despite the 10 Hz refresh. */
+            if (pressed.d_up || pressed.d_down || pressed.a || pressed.b ||
+                pressed.start || pressed.l || pressed.r) dirty = true;
+
             if (pressed.d_up)   sel = (sel - 1 + num_songs) % num_songs;
             if (pressed.d_down) sel = (sel + 1) % num_songs;
             if (pressed.a) {
@@ -150,8 +193,17 @@ int main(void) {
             }
         }
 
+        /* TICKS_BEFORE, not `<`. get_ticks() is a 32-bit counter at 46.875 MHz
+         * and wraps every 91 seconds; a plain comparison stalls the UI for one
+         * whole wrap period every time it happens. */
+        uint32_t now = get_ticks();
+        if (!dirty && TICKS_BEFORE(now, next_ui)) continue;
+        next_ui = now + TICKS_PER_SECOND / UI_HZ;
+        dirty = false;
+
         console_clear();
-        printf("midi64 demo -- %d songs, %d Hz\n", num_songs, SAMPLERATE);
+        printf("midi64 demo -- %d songs, %d Hz, tables built in %lu ms\n",
+               num_songs, SAMPLERATE, (unsigned long)prep_ms);
         printf("dpad select   A play   B stop   Start pause   L/R volume\n\n");
 
         /* A window around the selection rather than the whole list: the console
@@ -174,31 +226,32 @@ int main(void) {
         printf("\n");
 
         if (mix_frames > 0) {
-            /* TICKS_PER_SECOND is the 46.875 MHz COP0 count rate. A 60 Hz frame
-             * is TICKS_PER_SECOND/60 ticks; anything approaching 100% here
-             * means the engine cannot keep up and audio will stutter. */
-            uint32_t frame_ticks = TICKS_PER_SECOND / 60;
-            uint32_t avg = (uint32_t)(mix_ticks_total / mix_frames);
-            printf("mix cost: avg %lu.%01lu%%  peak %lu.%01lu%% of a 60Hz frame\n",
-                   (unsigned long)(avg * 100 / frame_ticks),
-                   (unsigned long)((avg * 1000 / frame_ticks) % 10),
-                   (unsigned long)(mix_ticks_peak * 100 / frame_ticks),
-                   (unsigned long)((mix_ticks_peak * 1000 / frame_ticks) % 10));
+            /* Cost is reported per second of wall clock, not per call.
+             *
+             * "% of a 60 Hz frame" was the wrong unit: mixer_try_play() only
+             * does work when an audio buffer has actually drained, so most
+             * calls return immediately and the figure moved with how fast this
+             * loop happened to spin. Summed ticks over elapsed time is the
+             * thing that matters -- what fraction of the CPU is audio.
+             *
+             * TICKS_PER_SECOND is the 46.875 MHz COP0 count rate. Approaching
+             * 100% means the engine cannot keep up and audio will stutter. */
+            uint32_t elapsed = (uint32_t)TICKS_DISTANCE(stat_start, now);
+            if (elapsed > TICKS_PER_SECOND / 4) {
+                uint32_t pct  = (uint32_t)(mix_ticks_total * 1000 / elapsed);
+                printf("cpu: %lu.%01lu%% of wall clock is audio   (peak burst "
+                       "%lu.%01lu%% of a 60Hz frame)\n",
+                       (unsigned long)(pct / 10), (unsigned long)(pct % 10),
+                       (unsigned long)(mix_ticks_peak * 100 / (TICKS_PER_SECOND / 60)),
+                       (unsigned long)((mix_ticks_peak * 1000 / (TICKS_PER_SECOND / 60)) % 10));
+            }
+            /* Restart the window periodically so the number tracks the current
+             * song rather than everything since boot. */
+            if (elapsed > TICKS_PER_SECOND * 5) {
+                stat_start = now; mix_ticks_total = 0; mix_ticks_peak = 0; mix_frames = 0;
+            }
         }
 
         console_render();
-
-        /* Pump the mixer, timing only that call. mixer_try_play() renders one
-         * audio buffer if one is free, which is where the synth actually runs. */
-        uint32_t t0 = get_ticks();
-        mixer_try_play();
-        uint32_t dt = get_ticks() - t0;
-
-        mix_ticks_total += dt;
-        mix_frames++;
-        if (dt > mix_ticks_peak) mix_ticks_peak = dt;
-        /* Reset the average periodically so it tracks the current song rather
-         * than everything since boot. */
-        if (mix_frames >= 600) { mix_frames = 1; mix_ticks_total = dt; }
     }
 }

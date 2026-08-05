@@ -280,6 +280,22 @@ static void release_wavetables(m64_synth_t *s) {
     s->sine = NULL;
 }
 
+int midi64_synth_prepare(int samplerate) {
+    if (wt_cache.wt && wt_cache.samplerate == samplerate) return MIDI64_OK;
+
+    /* Build through a throwaway synth rather than duplicating build_wavetables'
+     * caching rules here. Closing it drops the refcount to zero, which by
+     * design leaves the tables in the cache for the next real player. */
+    m64_synth_t *s = malloc(sizeof(m64_synth_t));
+    if (!s) return MIDI64_ERR_NOMEM;
+
+    midi64_config_t cfg = { MIDI64_SYNTH_PROCEDURAL, NULL, false, 0 };
+    int err = m64_synth_init(s, samplerate, &cfg);
+    if (err == MIDI64_OK) m64_synth_close(s);
+    free(s);
+    return err;
+}
+
 void midi64_synth_free_tables(void) {
     if (wt_cache.refcount == 0) {
         free(wt_cache.wt);
