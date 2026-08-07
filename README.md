@@ -171,9 +171,5 @@ why both exist and can be switched at runtime.
 
 **MIT** — see [LICENSE](LICENSE). Every source file carries an SPDX tag.
 
-Chosen because midi64 is a library meant to be embedded. MIT drops into AGPL projects (MainMenu),
-GPL ones (lithium64) and permissive ones alike, and sits comfortably on top of libdragon, which is
-public domain. GPL would have covered the first two and blocked the third for no gain.
-
 The MIDI files in [`testdata/`](testdata/) are **not** covered by it: they are CC0, public domain,
 and carry no copyright of their own.
