@@ -6,14 +6,59 @@ Every number here says how it was obtained. Where there is no measurement, it sa
 
 | What | Bytes | Notes |
 |---|---|---|
-| Wavetables | 71,680 | 5 shapes x 7 octave bands x 1024 samples x int16. **Shared** by every player at a given sample rate. |
+| Wavetables | 31,872 | 5 shapes x 7 octave bands, each band sized to its harmonic count. **Shared** by every player at a given sample rate. Rate-dependent: 24,192 at 16 kHz, 39,040 at 44.1 kHz. |
 | Table build scratch | 8,192 | `static int64_t acc[1024]` in `build_table()`, init only. |
+| Pan table | 512 | Two 128-entry uint16 arrays, built once. |
 | `m64_synth_t` | ~1,400 | 32 voices x ~40 bytes, plus 128+256 entries of pitch table. |
 | `m64_seq_t` | ~200 + 24/track | Track cursors, 16 channels of controller state. |
 | Song image | file size | Held whole; largest in the reference corpus is 21 KB. |
 
 The wavetables dominate and are shared, so a second simultaneous song costs about 1.6 KB plus its
-file, not 73 KB.
+file, not 33 KB.
+
+### Why the bands are not all 1024 samples
+
+They were, and it was the most expensive thing in the engine that nobody had measured. A wavetable
+is read by the per-sample inner loop at a stride proportional to its length, so an oversampled band
+costs cache misses in exact proportion to how oversampled it is — against an 8 KB data cache and a
+71,680-byte set, nothing was resident. Level 6 carries **one harmonic** at every sample rate tried
+(the top of that band is note 127, whose second harmonic is above Nyquist even at 44.1 kHz), so at
+1024 entries it was oversampled 1024x, and a note-96 voice walked all 64 of its cache lines twice
+per control block to read a sine.
+
+Two things fell out of asking each band how many harmonics it actually carries:
+
+- **Sizing.** `wt_len_for()` gives each band the shortest power of two holding `M64_WT_MIN_RATIO`
+  samples per period of its top harmonic.
+- **Sharing.** A one-harmonic band is a sine, and after per-table normalisation a one-harmonic saw
+  and a one-harmonic square are the *same samples*. A sine is one harmonic at every level. That is
+  11 of the 35 (shape, level) pairs — about 20 KB of the old set was one sine stored eleven times.
+
+`M64_WT_MIN_RATIO` was picked by sweeping it against `tools/aliastest.py`, worst case over the
+sixteen pitchtest cases, versus a uniform-1024 build:
+
+| ratio | 4 | 8 | **16** | 32 |
+|---|---|---|---|---|
+| worst alias regression | -13.6 dB | -5.5 dB | **-1.5 dB** | -0.5 dB |
+| bytes at 22050 Hz | 16,512 | 24,192 | **31,872** | 39,040 |
+
+16 is the knee. Its 1.5 dB is one case in sixteen — a square lead at note 93 — and every other
+case lands within 0.2 dB, two of them better. 32 buys that decibel back for 7 KB and hands level 3
+(notes 60..71, where most melodies live) its 2 KB table again, which is the opposite of the point.
+
+The first attempt used 4, reasoning that it was the tightest ratio the uniform design had ever run
+at. That reasoning was wrong: level 0 is the one band whose harmonic count is clamped by
+`MAX_HARMONICS` rather than by Nyquist, so its ratio was never a quality target anyone chose. The
+measurement said -13.6 dB and the number moved.
+
+### Measure alias with aliastest.py, not pitchtest.py
+
+`tools/pitchtest.py` collapses stereo to mono before the FFT. A mono downmix of two channels whose
+16-bit quantisation errors are independent reads about **2 dB cleaner** than either channel alone —
+the errors average down by root two. Whether they are independent is a property of the pan law, not
+of the synth: centring the pan table so CC10 64 gives `gain_l == gain_r` makes un-panned notes
+produce bit-identical channels, the averaging stops, and every case appears to lose 2 dB it never
+had. `tools/aliastest.py` reads one channel and A/Bs two renderers.
 
 `midi64_synth_free_tables()` returns the 70 KB, and is a no-op while any player is alive.
 `midi64_synth_prepare()` builds them up front so the cost does not land on the first note.
@@ -61,6 +106,38 @@ at the higher rate.
 Cost scales with **sounding voices**, not with `MIDI64_MAX_VOICES`: an idle slot costs one
 predictable branch per control block. The 5059x/1412x spread between the sparsest and densest song
 is 3.6x for a 3.1x difference in peak voice count, which is about right.
+
+### What the render-path pass bought
+
+Median of nine runs per song, same host, against the revision before the pass:
+
+| song | before | after | |
+|---|---|---|---|
+| 01. Battle Theme (28 voices) | 2201x | 2537x | +15.3% |
+| 19. East Town (9 voices) | 5368x | 6202x | +15.5% |
+| 26. Demon King Castle (32 voices) | 2586x | 2849x | +10.2% |
+
+Take that as a *lower bound* on what the N64 gets, not an estimate of it. The host reproduces the
+arithmetic that was removed and almost none of what the sizing change was actually aimed at: a
+multi-GHz core with megabytes of cache does not care that the wavetable set no longer overflows
+8 KB, and does not charge 37 cycles for the integer divide that `m64_ramp_step()` deletes. What
+changed:
+
+- **Inner loop specialised.** `render_voice()` is `always_inline` with `use_noise`, `use_lp` and
+  `mono` as compile-time flags, dispatched once per voice per block. Those were three per-sample
+  branches on values constant for the whole block, on a CPU with no branch predictor.
+- **Centre-panned voices cost one multiply, not two.** Once CC10 64 maps to exactly centre,
+  `gain_l == gain_r` for every channel that never sends CC10 — most of them.
+- **Gain-ramp divide replaced by a shift.** Two `div` per voice per block, 37 cycles each.
+- **Pan is a 128-entry table.** It was two `sin_q30()` evaluations and two 64-bit divisions per
+  voice, on every note-on and every CC7/10/11.
+- **Pitch bend no longer recomputes gains.** `m64_synth_update_channel()` split in half; bend
+  arrives in streams and cannot move a gain.
+- **Output stores are 64-bit.** On the N64 the destination is uncached — `samplebuffer_init()`
+  asserts on anything else — so every 16-bit store was its own RDRAM transaction, 44,100 a second
+  at 22050 stereo. Verified in the disassembly: 11 `sd` plus one `sh` for the tail.
+- **Table normalisation uses a reciprocal.** 1024 `ddiv` (69 cycles) per table became 1024 `dmult`
+  (8 cycles) plus one divide. Boot only.
 
 ## In ares — measured
 
@@ -132,9 +209,14 @@ are the closest thing, and ares is not an N64.
 
 The host figure does not translate. A 93 MHz VR4300 against a multi-GHz out-of-order core differs
 by far more than the clock ratio, and the gap is not a constant: this workload is a tight
-integer multiply-accumulate loop over a 92 KB table that does not fit in the VR4300's 8 KB data
-cache, so its real cost is likely dominated by cache misses that simply do not exist on the host.
-Scaling 1412x by any single factor would produce a confident number with nothing behind it.
+integer multiply-accumulate loop over a wavetable set that no longer overflows the VR4300's 8 KB
+data cache but still does not sit comfortably inside it, so its real cost is likely dominated by
+cache misses that simply do not exist on the host. Scaling 1412x by any single factor would
+produce a confident number with nothing behind it.
+
+This cuts both ways now. The +10–15% the host reports for the render-path pass is a *lower bound*:
+the host cannot see the cache-footprint change at all, and that was the change the pass was mainly
+for. Whether it is 15% or considerably more on hardware is exactly the number nobody has taken.
 
 **ares would not settle it either.** Its VR4300 is not cycle-accurate, so a percentage read out
 of an ares run measures ares, not an N64.
@@ -160,13 +242,24 @@ in its default state.
 In rough order of return per unit of effort and damage:
 
 1. **Drop the sample rate.** The demo already runs at 22050. 16000 is a further 27% and is still
-   above what the patch set's low-pass corners need.
-2. **Raise `M64_CTRL_BLOCK`** from 32. Amortises envelope and gain-ramp setup over more samples.
-   Costs timing resolution on note starts — at 64 frames, events quantise to 2.9 ms.
-3. **Lower `MIDI64_MAX_VOICES`.** Only helps if songs are actually hitting the cap; the corpus
+   above what the patch set's low-pass corners need. It also shrinks the wavetable set to 24 KB,
+   because the bands are sized from Nyquist.
+2. **Lower `M64_WT_MIN_RATIO`** from 16. 8 halves the set again to 24 KB at 22050 Hz and costs a
+   measured 5.5 dB of alias floor on the worst of the pitchtest cases; 4 costs 13.6 dB and is too
+   much. This is the one lever with a table of measurements already attached — see above.
+3. **Raise `M64_CTRL_BLOCK`** from 32. Amortises envelope and gain-ramp setup over more samples.
+   Costs timing resolution on note starts — at 64 frames, events quantise to 2.9 ms. Note
+   `m64_ramp_step()` needs `M64_CTRL_SHIFT` changed with it; there is a `#error` if you forget.
+4. **Lower `MIDI64_MAX_VOICES`.** Only helps if songs are actually hitting the cap; the corpus
    peaks at 28. Stealing takes the quietest releasing voice first, so the damage is gradual.
-4. **Drop linear interpolation** in the oscillator, reading the nearest table sample instead.
+5. **Drop linear interpolation** in the oscillator, reading the nearest table sample instead.
    Saves a multiply and a load per voice per sample; costs a raised noise floor, worst at low
-   notes where the phase increment is small relative to the table.
-5. **Move the mix to the RSP.** The inner loop is exactly the shape RSP vector units are for.
+   notes where the phase increment is small relative to the table. Note this interacts with lever
+   2: the sizing rule exists *because* interpolation error scales with harmonics-per-sample, so
+   dropping interpolation means `M64_WT_MIN_RATIO` has to go back up.
+6. **Move the mix to the RSP.** The inner loop is exactly the shape RSP vector units are for.
    This is a large piece of work and should not be started before the number above exists.
+
+Already taken, so not on the list: per-sample branches on block constants, the gain-ramp divide,
+the per-voice pan computation, recomputing gains on pitch bend, and 16-bit stores into uncached
+memory. See "What the render-path pass bought".

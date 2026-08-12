@@ -109,6 +109,40 @@ else
     fi
 fi
 
+# ------------------------------------------------------------ alias ---------
+
+# Reported, NOT asserted, and that is deliberate.
+#
+# An absolute threshold here would be a check that cannot go red, which this
+# suite already takes the position is worse than no check at all (see the
+# --mutate gate above). Measured: a correct build's worst non-sine case is
+# -38 dB, and rebuilding with M64_WT_MIN_RATIO 1 -- tables undersized by a
+# factor of sixteen, which is unambiguously broken -- only reaches -32.8. Five
+# decibels of separation cannot carry a threshold that is also stable.
+#
+# The metric is discriminating as a *delta*, which is what tools/aliastest.py
+# does when handed a second binary:
+#
+#     tools/aliastest.py build/render /path/to/reference/render
+#
+# That is the check to run before and after touching the oscillator. Note it
+# reads one channel rather than pitchtest's mono downmix, because two channels
+# with independent quantisation errors average about 2 dB cleaner than either
+# alone -- so the downmix moves when the pan law changes even though nothing
+# about the synth has.
+echo
+echo "== alias floor (informational) =="
+if ! python3 -c "import numpy" 2>/dev/null; then
+    echo "  skipped: numpy not available"
+else
+    # Flute is excluded from the summary: it is a pure sine, so "energy outside
+    # the harmonic series" measures nothing but the noise floor, and it reads
+    # about -4 dB in every build there has ever been.
+    worst=$(python3 tools/aliastest.py "$RENDER" 2>/dev/null \
+            | awk 'BEGIN{w=-999} /dB$/ && $0 !~ /Flute/ {v=$NF; sub("dB","",v); if (v+0 > w) w = v+0} END {print w}')
+    echo "  worst non-sine case: ${worst} dB   (A/B against a reference binary to regression-test this)"
+fi
+
 # ------------------------------------------------- wavetable cache ----------
 
 # This regressed silently once: the cache was gated on refcount > 0, which only

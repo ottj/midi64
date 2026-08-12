@@ -308,6 +308,69 @@ static void be_release(m64_synth_t *s, m64_voice_t *v) {
         m64_env_enter(s, v, M64_ENV_RELEASE);
 }
 
+/**
+ * @brief One sampled voice's contribution to a control block.
+ *
+ * @p bits8 and @p mono are constants at every call site. The first was a
+ * per-sample test of a property of the whole bank; the second is the
+ * centre-panned case, which drops one multiply per sample. See the same
+ * treatment in synth.c's render_voice() for why a VR4300 cares.
+ */
+static inline __attribute__((always_inline))
+void render_bank_voice(m64_voice_t *v, int32_t *out, int n,
+                       int32_t gl, int32_t gr, int32_t dgl, int32_t dgr,
+                       int bits8, int mono) {
+    const int8_t  *p8  = (const int8_t *)v->bk.bank.pcm;
+    const int16_t *p16 = (const int16_t *)v->bk.bank.pcm;
+    uint64_t pos  = v->bk.bank.pos;
+    uint64_t step = v->bk.bank.step;
+    uint32_t len  = v->bk.bank.length;
+    uint32_t ls   = v->bk.bank.loop_start;
+    uint32_t le   = v->bk.bank.loop_end;
+
+    for (int k = 0; k < n; k++) {
+        uint32_t idx = (uint32_t)(pos >> 32);
+
+        if (le > ls) {
+            while (idx >= le) {
+                pos -= (uint64_t)(le - ls) << 32;
+                idx = (uint32_t)(pos >> 32);
+            }
+        } else if (idx >= len) {
+            /* One-shot finished. Silence the voice and stop reading; the
+             * envelope may still be in sustain if the file never sent a
+             * note-off, and without this it would read past the sample. */
+            v->stage = M64_ENV_IDLE;
+            break;
+        }
+
+        uint32_t nxt = idx + 1;
+        if (le > ls) { if (nxt >= le) nxt = ls; }
+        else if (nxt >= len) nxt = idx;
+
+        int32_t a, c2;
+        if (bits8) { a = (int32_t)p8[idx] << 8;  c2 = (int32_t)p8[nxt] << 8; }
+        else       { a = p16[idx];               c2 = p16[nxt]; }
+
+        int32_t frac = (int32_t)((pos >> 16) & 0xffff);
+        int32_t smp = a + (((c2 - a) * frac) >> 16);
+        pos += step;
+
+        if (mono) {
+            int32_t o = (smp * gl) >> M64_Q15;
+            out[2 * k]     += o;
+            out[2 * k + 1] += o;
+        } else {
+            out[2 * k]     += (smp * gl) >> M64_Q15;
+            out[2 * k + 1] += (smp * gr) >> M64_Q15;
+            gr += dgr;
+        }
+        gl += dgl;
+    }
+
+    v->bk.bank.pos = pos;
+}
+
 static void be_render(m64_synth_t *s, int32_t *out, int n) {
     const struct m64_bank_s *b = s->bank;
     const int bits8 = (b->bits == 8);
@@ -324,53 +387,18 @@ static void be_render(m64_synth_t *s, int32_t *out, int n) {
         int32_t gr0 = (e0 * v->gain_r) >> M64_Q15;
         int32_t gl1 = (e1 * v->gain_l) >> M64_Q15;
         int32_t gr1 = (e1 * v->gain_r) >> M64_Q15;
-        int32_t dgl = (gl1 - gl0) / n;
-        int32_t dgr = (gr1 - gr0) / n;
-        int32_t gl = gl0, gr = gr0;
+        int32_t dgl = m64_ramp_step(gl1 - gl0, n);
+        int32_t dgr = m64_ramp_step(gr1 - gr0, n);
 
-        const int8_t  *p8  = (const int8_t *)v->bk.bank.pcm;
-        const int16_t *p16 = (const int16_t *)v->bk.bank.pcm;
-        uint64_t pos  = v->bk.bank.pos;
-        uint64_t step = v->bk.bank.step;
-        uint32_t len  = v->bk.bank.length;
-        uint32_t ls   = v->bk.bank.loop_start;
-        uint32_t le   = v->bk.bank.loop_end;
+        const int mono = (v->gain_l == v->gain_r);
 
-        for (int k = 0; k < n; k++) {
-            uint32_t idx = (uint32_t)(pos >> 32);
-
-            if (le > ls) {
-                while (idx >= le) {
-                    pos -= (uint64_t)(le - ls) << 32;
-                    idx = (uint32_t)(pos >> 32);
-                }
-            } else if (idx >= len) {
-                /* One-shot finished. Silence the voice and stop reading; the
-                 * envelope may still be in sustain if the file never sent a
-                 * note-off, and without this it would read past the sample. */
-                v->stage = M64_ENV_IDLE;
-                break;
-            }
-
-            uint32_t nxt = idx + 1;
-            if (le > ls) { if (nxt >= le) nxt = ls; }
-            else if (nxt >= len) nxt = idx;
-
-            int32_t a, c2;
-            if (bits8) { a = (int32_t)p8[idx] << 8;  c2 = (int32_t)p8[nxt] << 8; }
-            else       { a = p16[idx];               c2 = p16[nxt]; }
-
-            int32_t frac = (int32_t)((pos >> 16) & 0xffff);
-            int32_t smp = a + (((c2 - a) * frac) >> 16);
-            pos += step;
-
-            out[2 * k]     += (smp * gl) >> M64_Q15;
-            out[2 * k + 1] += (smp * gr) >> M64_Q15;
-            gl += dgl;
-            gr += dgr;
+        if (bits8) {
+            if (mono) render_bank_voice(v, out, n, gl0, gr0, dgl, dgr, 1, 1);
+            else      render_bank_voice(v, out, n, gl0, gr0, dgl, dgr, 1, 0);
+        } else {
+            if (mono) render_bank_voice(v, out, n, gl0, gr0, dgl, dgr, 0, 1);
+            else      render_bank_voice(v, out, n, gl0, gr0, dgl, dgr, 0, 0);
         }
-
-        v->bk.bank.pos = pos;
     }
 }
 

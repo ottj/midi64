@@ -10,11 +10,18 @@
  * one-ULP difference in a wavetable is a difference in every sample that reads
  * it. Integer tables make `cmp host.wav n64.wav` a real test.
  *
- * Aliasing is handled with mipmapped band-limited tables: nine sets of
- * wavetables, one per octave, each summing only the harmonics that fit under
- * Nyquist for the highest note in its octave. A naive saw is unusable above
- * about MIDI note 60 at 22 kHz -- the aliased partials fold down into the
- * middle of the mix and the whole arrangement sounds detuned.
+ * Aliasing is handled with mipmapped band-limited tables: M64_WT_LEVELS sets
+ * of wavetables, one per octave, each summing only the harmonics that fit
+ * under Nyquist for the highest note in its octave. A naive saw is unusable
+ * above about MIDI note 60 at 22 kHz -- the aliased partials fold down into
+ * the middle of the mix and the whole arrangement sounds detuned.
+ *
+ * The tables are **not** all the same length. Each is sized to the harmonics
+ * it carries, and the bands that come out at one harmonic -- every sine level,
+ * and the top level of every shape -- share a single 64-entry table. See
+ * plan_tables() and M64_WT_MIN_RATIO. Uniform lengths cost 71,680 bytes read
+ * at a stride proportional to the length, against an 8 KB data cache; sized
+ * lengths cost 31,872 at 22050 Hz.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -141,8 +148,35 @@ static int harmonics_for_level(const m64_synth_t *s, int level) {
     int k = (int)(nyq_q16 / f_q16);
     if (k < 1) k = 1;
     if (k > MAX_HARMONICS) k = MAX_HARMONICS;
-    if (k > M64_WT_LEN / 2) k = M64_WT_LEN / 2;   /* Nyquist of the table itself */
+    if (k > M64_WT_MAX_LEN / 2) k = M64_WT_MAX_LEN / 2;  /* table's own Nyquist */
     return k;
+}
+
+/**
+ * @brief Harmonics the table for (@p shape, @p level) actually carries.
+ *
+ * Shape enters into it for exactly one reason, and it is worth the extra
+ * function: a sine is one harmonic at *every* level. The band-limit that
+ * shrinks a saw as it climbs has nothing left to take off a sine, so all seven
+ * sine levels hold the same samples -- and, once the length is derived from
+ * this number, the same 64 of them.
+ */
+static int eff_harmonics(const m64_synth_t *s, int shape, int level) {
+    return (shape == M64_SHAPE_SINE) ? 1 : harmonics_for_level(s, level);
+}
+
+/** @brief Shortest power-of-two table giving @p nharm harmonics at least
+ *  M64_WT_MIN_RATIO samples per period of the top one. */
+static int wt_len_for(int nharm) {
+    int len = M64_WT_MIN_LEN;
+    while (len < nharm * M64_WT_MIN_RATIO && len < M64_WT_MAX_LEN) len <<= 1;
+    return len;
+}
+
+static int wt_bits_for(int len) {
+    int b = 0;
+    while ((1 << b) < len) b++;
+    return b;
 }
 
 /**
@@ -195,11 +229,18 @@ static int32_t harmonic_amp(int shape, int k) {
  * build the full set in ares. The table reduces that to M64_WT_LEN evaluations
  * total, done once by the caller.
  */
-static void build_table(int16_t *dst, int shape, int nharm, const int32_t *sinq30) {
-    static int64_t acc[M64_WT_LEN];   /* 8 KB, init-only; the alternative is a
-                                       * malloc that can fail after the caller
-                                       * has already committed to this level. */
-    memset(acc, 0, sizeof(acc));
+static void build_table(int16_t *dst, int len, int shape, int nharm,
+                        const int32_t *sinq30) {
+    static int64_t acc[M64_WT_MAX_LEN]; /* 8 KB, init-only; the alternative is a
+                                         * malloc that can fail after the caller
+                                         * has already committed to this level. */
+    memset(acc, 0, (size_t)len * sizeof(acc[0]));
+
+    /* sinq30 is one period at M64_WT_MAX_LEN resolution and every table length
+     * is a power-of-two divisor of it, so harmonic k of a len-point table
+     * steps through it by exactly k * (MAX_LEN / len). Still not an
+     * approximation: every phase this visits is one sinq30 holds exactly. */
+    const int gen = M64_WT_MAX_LEN / len;
 
     for (int k = 1; k <= nharm; k++) {
         int32_t amp = harmonic_amp(shape, k);
@@ -207,9 +248,10 @@ static void build_table(int16_t *dst, int shape, int nharm, const int32_t *sinq3
         /* Walking the index by k and masking is the same sequence the phase
          * accumulator produced, without the accumulator. */
         int idx = 0;
-        for (int i = 0; i < M64_WT_LEN; i++) {
+        const int step = k * gen;
+        for (int i = 0; i < len; i++) {
             acc[i] += ((int64_t)sinq30[idx] * amp) >> 16;
-            idx = (idx + k) & (M64_WT_LEN - 1);
+            idx = (idx + step) & (M64_WT_MAX_LEN - 1);
         }
     }
 
@@ -217,14 +259,21 @@ static void build_table(int16_t *dst, int shape, int nharm, const int32_t *sinq3
      * scale) is why the patch table carries its own gain trim: two tables that
      * both peak at 32000 do not carry the same energy. */
     int64_t peak = 1;
-    for (int i = 0; i < M64_WT_LEN; i++) {
+    for (int i = 0; i < len; i++) {
         int64_t a = acc[i] < 0 ? -acc[i] : acc[i];
         if (a > peak) peak = a;
     }
-    for (int i = 0; i < M64_WT_LEN; i++) {
-        int64_t v = (acc[i] * 32000) / peak;
-        dst[i] = (int16_t)v;
-    }
+
+    /* One reciprocal and len multiplies rather than len divides. A VR4300
+     * `ddiv` is 69 cycles against 8 for `dmult`, and this ran once per sample
+     * of every table at boot. peak is shifted down into 30 bits first so the
+     * reciprocal is never coarser than one part in 64000 -- well under one LSB
+     * of a 32000 full scale, and the shift is 3 or 0 in practice. */
+    int sh = 0;
+    while ((peak >> sh) > 0x3fffffff) sh++;
+    const int64_t recip = ((int64_t)32000 << 31) / (peak >> sh);
+    for (int i = 0; i < len; i++)
+        dst[i] = (int16_t)(((acc[i] >> sh) * recip) >> 31);
 }
 
 /**
@@ -242,10 +291,58 @@ static void build_table(int16_t *dst, int shape, int nharm, const int32_t *sinq3
  * context, and midi64_player_init() is not something to do from an interrupt.
  */
 static struct {
-    int16_t *wt;
-    int      samplerate;
-    int      refcount;
+    int16_t     *wt;
+    m64_wtdesc_t desc[M64_WT_SHAPES][M64_WT_LEVELS];
+    int          samplerate;
+    int          refcount;
 } wt_cache;
+
+/**
+ * @brief Decide where every table lives, and return the total entry count.
+ *
+ * Two kinds of sharing happen here, and neither is a special case bolted on:
+ * both fall out of asking each band how many harmonics it carries.
+ *
+ *   - A band with one harmonic is a sine. After per-table normalisation the
+ *     amplitude that harmonic started with is gone, so a one-harmonic saw, a
+ *     one-harmonic square and a sine are the *same samples*. At every sample
+ *     rate tried, level 6 is one harmonic for all five shapes (the top of that
+ *     band is note 127, whose second harmonic is above Nyquist even at 44100),
+ *     and a sine is one harmonic at all seven levels. That is 11 of the 35
+ *     (shape, level) pairs pointing at a single 64-entry table.
+ *   - The rest are sized by wt_len_for(), so the length falls with the band.
+ *
+ * Together those took the set from 71,680 bytes of which 20 KB was one sine
+ * stored eleven times, to about 16 KB at 22050 Hz.
+ *
+ * The offsets are uint16_t, which cannot overflow: the absolute worst case is
+ * every one of the 35 pairs at M64_WT_MAX_LEN, or 35,840 entries.
+ */
+static size_t plan_tables(m64_synth_t *s) {
+    size_t off = 0;
+    int    shared = -1;   /* where the single-harmonic sine went, once placed */
+
+    for (int shape = 0; shape < M64_WT_SHAPES; shape++) {
+        for (int lvl = 0; lvl < M64_WT_LEVELS; lvl++) {
+            int nh  = eff_harmonics(s, shape, lvl);
+            int len = wt_len_for(nh);
+            size_t at;
+
+            if (nh == 1) {
+                if (shared < 0) { shared = (int)off; off += (size_t)len; }
+                at = (size_t)shared;
+            } else {
+                at = off;
+                off += (size_t)len;
+            }
+
+            s->wt_desc[shape][lvl].off   = (uint16_t)at;
+            s->wt_desc[shape][lvl].mask  = (uint16_t)(len - 1);
+            s->wt_desc[shape][lvl].shift = (uint8_t)(32 - wt_bits_for(len));
+        }
+    }
+    return off;
+}
 
 static int build_wavetables(m64_synth_t *s) {
     /* Reuse whenever the cached set matches the rate, *regardless of refcount*.
@@ -257,41 +354,39 @@ static int build_wavetables(m64_synth_t *s) {
     if (wt_cache.wt && wt_cache.samplerate == s->samplerate) {
         wt_cache.refcount++;
         s->wt = wt_cache.wt;
-        s->sine = &s->wt[(size_t)M64_SHAPE_SINE * M64_WT_LEVELS * M64_WT_LEN];
+        memcpy(s->wt_desc, wt_cache.desc, sizeof(s->wt_desc));
         return MIDI64_OK;
     }
     /* A live set at a different rate cannot be shared and cannot be freed
      * either -- someone is still reading it. This one gets its own copy and
      * frees it directly; only the cached set is refcounted. */
 
-    size_t n = (size_t)M64_WT_SHAPES * M64_WT_LEVELS * M64_WT_LEN;
+    size_t n = plan_tables(s);
     s->wt = malloc(n * sizeof(int16_t));
     if (!s->wt) return MIDI64_ERR_NOMEM;
 
     /* One period of sine in Q30, the generator for every table below. Built
-     * with M64_WT_LEN polynomial evaluations instead of the ~2.4 million the
-     * inner loops would otherwise perform. Static rather than on the stack:
-     * 4 KB is more than libdragon's default stack wants to give up. */
-    static int32_t sinq30[M64_WT_LEN];
-    for (int i = 0; i < M64_WT_LEN; i++)
-        sinq30[i] = sin_q30((uint32_t)i << M64_WT_SHIFT);
+     * with M64_WT_MAX_LEN polynomial evaluations instead of the ~2.4 million
+     * the inner loops would otherwise perform. Static rather than on the
+     * stack: 4 KB is more than libdragon's default stack wants to give up. */
+    static int32_t sinq30[M64_WT_MAX_LEN];
+    for (int i = 0; i < M64_WT_MAX_LEN; i++)
+        sinq30[i] = sin_q30((uint32_t)i << (32 - M64_WT_MAX_BITS));
+
+    /* The shared single-harmonic table, built through the sine's own level 0
+     * because that is the pair plan_tables() placed it at. Every other band
+     * that came out at one harmonic aliases this range. */
+    const m64_wtdesc_t *sd = &s->wt_desc[M64_SHAPE_SINE][0];
+    build_table(&s->wt[sd->off], sd->mask + 1, M64_SHAPE_SINE, 1, sinq30);
 
     for (int shape = 0; shape < M64_WT_SHAPES; shape++) {
         for (int lvl = 0; lvl < M64_WT_LEVELS; lvl++) {
-            int nharm = harmonics_for_level(s, lvl);
-            /* A pure sine needs no mipmapping, and building it nine times is
-             * nine times the cost for identical bytes. */
-            if (shape == M64_SHAPE_SINE && lvl > 0) {
-                memcpy(&s->wt[((size_t)shape * M64_WT_LEVELS + lvl) * M64_WT_LEN],
-                       &s->wt[((size_t)shape * M64_WT_LEVELS) * M64_WT_LEN],
-                       M64_WT_LEN * sizeof(int16_t));
-                continue;
-            }
-            build_table(&s->wt[((size_t)shape * M64_WT_LEVELS + lvl) * M64_WT_LEN],
-                        shape, nharm, sinq30);
+            int nharm = eff_harmonics(s, shape, lvl);
+            if (nharm == 1) continue;      /* shares the table built above */
+            const m64_wtdesc_t *d = &s->wt_desc[shape][lvl];
+            build_table(&s->wt[d->off], d->mask + 1, shape, nharm, sinq30);
         }
     }
-    s->sine = &s->wt[(size_t)M64_SHAPE_SINE * M64_WT_LEVELS * M64_WT_LEN];
 
     if (wt_cache.refcount == 0) {
         /* Nobody is reading the old set, so this rate's tables become the
@@ -299,6 +394,7 @@ static int build_wavetables(m64_synth_t *s) {
          * stay private and it frees them itself. */
         free(wt_cache.wt);
         wt_cache.wt = s->wt;
+        memcpy(wt_cache.desc, s->wt_desc, sizeof(wt_cache.desc));
         wt_cache.samplerate = s->samplerate;
         wt_cache.refcount = 1;
     }
@@ -318,7 +414,6 @@ static void release_wavetables(m64_synth_t *s) {
         free(s->wt);                    /* private copy at an odd rate */
     }
     s->wt = NULL;
-    s->sine = NULL;
 }
 
 int midi64_synth_prepare(int samplerate) {
@@ -345,9 +440,13 @@ void midi64_synth_free_tables(void) {
     }
 }
 
-static const int16_t *table_for(const m64_synth_t *s, int shape, int note) {
-    int lvl = level_for_note(note);
-    return &s->wt[((size_t)shape * M64_WT_LEVELS + lvl) * M64_WT_LEN];
+/** @brief Point a voice at the band-limited table for its shape and note, and
+ *  give it the shift and mask that go with that table's length. */
+static void select_table(const m64_synth_t *s, m64_voice_t *v, int shape, int note) {
+    const m64_wtdesc_t *d = &s->wt_desc[shape][level_for_note(note)];
+    v->bk.proc.table = &s->wt[d->off];
+    v->bk.proc.mask  = d->mask;
+    v->bk.proc.shift = d->shift;
 }
 
 /* ------------------------------------------------------------ envelopes -- */
@@ -421,6 +520,45 @@ int32_t m64_env_tick(m64_synth_t *s, m64_voice_t *v) {
 
 /* ---------------------------------------------------------------- gains -- */
 
+/** @brief Constant-power pan gains in Q15, indexed by CC10. Held in uint16_t
+ *  because hard-over is sin(pi/2) == M64_ONE_Q15 == 32768, one past int16_t. */
+static uint16_t pan_l_q15[128], pan_r_q15[128];
+static bool     pan_ready;
+
+/**
+ * @brief Build the pan table.
+ *
+ * This used to be two sin_q30() evaluations and two 64-bit divisions *per
+ * voice*, run on every note-on, every CC7/10/11 and -- until the update split
+ * -- every pitch bend. Pan takes 128 values; there was never a reason to
+ * compute it.
+ *
+ * The position mapping changed with the table, and deliberately. `pan / 127`
+ * puts CC10 64 at 0.50394 rather than dead centre: a 0.1 dB channel imbalance
+ * on every channel that never sends CC10, which is most of them. Centring on
+ * 64 instead (`0.5 + (pan - 64) / 127`, clamped) is both more correct -- GM
+ * says 64 is centre -- and what lets gain_l == gain_r, which is the test
+ * be_render() uses to drop to one multiply per sample. The ends still go hard
+ * over: pan 0 clamps to 0 and pan 127 lands at 0.996.
+ */
+static void build_pan_table(void) {
+    if (pan_ready) return;
+    for (int p = 0; p < 128; p++) {
+        /* In 64 bits, for the same reason the code this replaced said so:
+         * `(p - 64) << 30` overflows an int32 for any p >= 66, and the wrap
+         * put pan 127 at 0.492 instead of 0.996 -- a hard-right channel
+         * rendered very nearly centred. Caught by bisecting a +5.7 dB band
+         * shift in the left channel of "14. Traveling The Sky", which pans a
+         * lead to 127. */
+        int64_t pos = ((((int64_t)p - 64) << 30) / 127) + (1 << 29);
+        if (pos < 0) pos = 0;
+        if (pos > (1 << 30)) pos = 1 << 30;
+        pan_r_q15[p] = (uint16_t)(sin_q30((uint32_t)pos) >> 15);
+        pan_l_q15[p] = (uint16_t)(sin_q30((uint32_t)((1 << 30) - pos)) >> 15);
+    }
+    pan_ready = true;
+}
+
 /** @brief Recompute a voice's stereo gains from velocity, channel and patch. */
 static void update_gains(m64_synth_t *s, m64_voice_t *v, const m64_channel_t *c) {
     (void)s;
@@ -438,19 +576,17 @@ static void update_gains(m64_synth_t *s, m64_voice_t *v, const m64_channel_t *c)
     g = (g * exp) >> M64_Q15;
     g = (g * v->patch_gain) >> M64_Q15;
 
-    /* Constant-power pan straight off the sine polynomial: pan 0 reads sin(0)
-     * and pan 127 reads sin(pi/2), so the pair sums to unity power at every
-     * point including the centre, where linear panning dips by 3 dB.
+    /* Constant-power pan: the pair sums to unity power at every point,
+     * including the centre, where linear panning dips by 3 dB.
      *
-     * The shift must happen in 64 bits. `pan << 30` overflows uint32_t for any
-     * pan >= 4, and the wrapped value put centre-panned channels at roughly
-     * -25 dBFS while still sounding perfectly normal -- just very quiet. */
+     * The product has to be taken in 64 bits. g carries patch_gain, which the
+     * bank backend clamps at 4x unity precisely so a quiet SoundFont can be
+     * brought up, and 4 * 32768 * 32768 is one past what an int32 holds. The
+     * old code did this multiply in 32 bits and would have wrapped a
+     * hard-panned voice on a loud region straight to a negative gain. */
     uint32_t pan = c->pan > 127 ? 127 : c->pan;
-    int32_t pr = sin_q30((uint32_t)(((uint64_t)pan << 30) / 127)) >> 15;
-    int32_t pl = sin_q30((uint32_t)(((uint64_t)(127 - pan) << 30) / 127)) >> 15;
-
-    v->gain_l = (g * pl) >> M64_Q15;
-    v->gain_r = (g * pr) >> M64_Q15;
+    v->gain_l = (int32_t)(((int64_t)g * pan_l_q15[pan]) >> M64_Q15);
+    v->gain_r = (int32_t)(((int64_t)g * pan_r_q15[pan]) >> M64_Q15);
 }
 
 static void update_pitch(m64_synth_t *s, m64_voice_t *v, const m64_channel_t *c) {
@@ -567,6 +703,22 @@ void m64_synth_all_off(m64_synth_t *s, int chn, bool immediate) {
     }
 }
 
+void m64_synth_update_pitch(m64_synth_t *s, const m64_channel_t *c, int chn) {
+    for (int i = 0; i < MIDI64_MAX_VOICES; i++) {
+        m64_voice_t *v = &s->voices[i];
+        if (v->stage == M64_ENV_IDLE || v->channel != chn) continue;
+        update_pitch(s, v, c);
+    }
+}
+
+void m64_synth_update_gains(m64_synth_t *s, const m64_channel_t *c, int chn) {
+    for (int i = 0; i < MIDI64_MAX_VOICES; i++) {
+        m64_voice_t *v = &s->voices[i];
+        if (v->stage == M64_ENV_IDLE || v->channel != chn) continue;
+        update_gains(s, v, c);
+    }
+}
+
 void m64_synth_update_channel(m64_synth_t *s, const m64_channel_t *c, int chn) {
     for (int i = 0; i < MIDI64_MAX_VOICES; i++) {
         m64_voice_t *v = &s->voices[i];
@@ -608,7 +760,7 @@ static void be_start(m64_synth_t *s, m64_voice_t *v, const m64_channel_t *c) {
         p = m64_patch_for_program(c->program);
     }
 
-    v->bk.proc.table = table_for(s, p->shape, v->base_pitch_q8 >> 8);
+    select_table(s, v, p->shape, v->base_pitch_q8 >> 8);
     v->bk.proc.noise_mix = p->noise_mix;
     /* Seeding from the age counter rather than a constant stops every snare hit
      * from being the identical waveform, which is audible as a machine-gun
@@ -652,6 +804,68 @@ static inline uint32_t noise_next(uint32_t *st) {
 }
 
 /**
+ * @brief One voice's contribution to a control block.
+ *
+ * @p use_noise, @p use_lp and @p mono are compile-time constants at every call
+ * site, which is the whole point of the always_inline: they were per-sample
+ * branches on values that cannot change within a block, and a VR4300 has no
+ * branch predictor to hide them behind. The dispatch below instantiates the
+ * eight combinations and picks one per voice per block.
+ *
+ * @p mono is the case where gain_l == gain_r, which since the pan table
+ * centres properly on CC10 64 is most voices in most files -- nothing has to
+ * send CC10 for it to hold. It drops one 32-bit multiply out of the per-sample
+ * work, and on a VR4300 a `mult` is five cycles plus the `mflo` interlock.
+ */
+static inline __attribute__((always_inline))
+void render_voice(m64_voice_t *v, int32_t *out, int n,
+                  int32_t gl, int32_t gr, int32_t dgl, int32_t dgr,
+                  int use_noise, int use_lp, int mono) {
+    const int16_t *tab  = v->bk.proc.table;
+    const uint32_t mask = v->bk.proc.mask;
+    const uint32_t sh   = v->bk.proc.shift;
+    uint32_t ph  = v->phase;
+    uint32_t inc = v->phase_inc;
+    uint32_t ns  = v->bk.proc.noise_state;
+    int32_t  nm  = v->bk.proc.noise_mix;
+    int32_t  lp  = v->bk.proc.lp_state;
+    int32_t  lpc = v->bk.proc.lp_coeff;
+
+    for (int k = 0; k < n; k++) {
+        uint32_t idx  = ph >> sh;
+        int32_t  frac = (int32_t)((ph >> (sh - 16)) & 0xffff);
+        int32_t  a = tab[idx];
+        int32_t  b = tab[(idx + 1) & mask];
+        int32_t  smp = a + (((b - a) * frac) >> 16);
+        ph += inc;
+
+        if (use_noise) {
+            int32_t nz = (int32_t)(noise_next(&ns) >> 16) - 32768;
+            smp += ((nz - smp) * nm) >> M64_Q15;
+        }
+        if (use_lp) {
+            lp += ((smp - lp) * lpc) >> M64_Q15;
+            smp = lp;
+        }
+
+        if (mono) {
+            int32_t o = (smp * gl) >> M64_Q15;
+            out[2 * k]     += o;
+            out[2 * k + 1] += o;
+        } else {
+            out[2 * k]     += (smp * gl) >> M64_Q15;
+            out[2 * k + 1] += (smp * gr) >> M64_Q15;
+            gr += dgr;
+        }
+        gl += dgl;
+    }
+
+    v->phase = ph;
+    v->bk.proc.noise_state = ns;
+    v->bk.proc.lp_state = lp;
+}
+
+/**
  * @brief Mix every sounding voice into @p out for one control block.
  *
  * @p out is interleaved stereo int32 accumulators, already zeroed by the caller.
@@ -673,44 +887,23 @@ static void be_render(m64_synth_t *s, int32_t *out, int n) {
         int32_t gr0 = (e0 * v->gain_r) >> M64_Q15;
         int32_t gl1 = (e1 * v->gain_l) >> M64_Q15;
         int32_t gr1 = (e1 * v->gain_r) >> M64_Q15;
-        int32_t dgl = (gl1 - gl0) / n;
-        int32_t dgr = (gr1 - gr0) / n;
+        int32_t dgl = m64_ramp_step(gl1 - gl0, n);
+        int32_t dgr = m64_ramp_step(gr1 - gr0, n);
 
-        const int16_t *tab = v->bk.proc.table;
-        uint32_t ph  = v->phase;
-        uint32_t inc = v->phase_inc;
-        uint32_t ns  = v->bk.proc.noise_state;
-        int32_t  nm  = v->bk.proc.noise_mix;
-        int32_t  lp  = v->bk.proc.lp_state;
-        int32_t  lpc = v->bk.proc.lp_coeff;
-        int32_t  gl  = gl0, gr = gr0;
+        int sel = (v->bk.proc.noise_mix ? 4 : 0)
+                | (v->bk.proc.lp_coeff  ? 2 : 0)
+                | (v->gain_l == v->gain_r ? 1 : 0);
 
-        for (int k = 0; k < n; k++) {
-            uint32_t idx  = ph >> M64_WT_SHIFT;
-            int32_t  frac = (int32_t)((ph >> (M64_WT_SHIFT - 16)) & 0xffff);
-            int32_t  a = tab[idx];
-            int32_t  b = tab[(idx + 1) & (M64_WT_LEN - 1)];
-            int32_t  smp = a + (((b - a) * frac) >> 16);
-            ph += inc;
-
-            if (nm) {
-                int32_t nz = (int32_t)(noise_next(&ns) >> 16) - 32768;
-                smp += ((nz - smp) * nm) >> M64_Q15;
-            }
-            if (lpc) {
-                lp += ((smp - lp) * lpc) >> M64_Q15;
-                smp = lp;
-            }
-
-            out[2 * k]     += (smp * gl) >> M64_Q15;
-            out[2 * k + 1] += (smp * gr) >> M64_Q15;
-            gl += dgl;
-            gr += dgr;
+        switch (sel) {
+            case 0: render_voice(v, out, n, gl0, gr0, dgl, dgr, 0, 0, 0); break;
+            case 1: render_voice(v, out, n, gl0, gr0, dgl, dgr, 0, 0, 1); break;
+            case 2: render_voice(v, out, n, gl0, gr0, dgl, dgr, 0, 1, 0); break;
+            case 3: render_voice(v, out, n, gl0, gr0, dgl, dgr, 0, 1, 1); break;
+            case 4: render_voice(v, out, n, gl0, gr0, dgl, dgr, 1, 0, 0); break;
+            case 5: render_voice(v, out, n, gl0, gr0, dgl, dgr, 1, 0, 1); break;
+            case 6: render_voice(v, out, n, gl0, gr0, dgl, dgr, 1, 1, 0); break;
+            default:render_voice(v, out, n, gl0, gr0, dgl, dgr, 1, 1, 1); break;
         }
-
-        v->phase = ph;
-        v->bk.proc.noise_state = ns;
-        v->bk.proc.lp_state = lp;
     }
 }
 
@@ -741,6 +934,7 @@ int m64_synth_init(m64_synth_t *s, int samplerate, const midi64_config_t *cfg) {
     }
 
     build_pitch_tables(s);
+    build_pan_table();          /* both backends pan through update_gains() */
     return s->be->init(s, cfg);
 }
 
