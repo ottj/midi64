@@ -309,6 +309,10 @@ typedef struct m64_backend_s {
     void (*render) (m64_synth_t *s, int32_t *out, int nframes);
 } m64_backend_t;
 
+/** @brief One voice's filter and noise state as the RSP backend keeps it. */
+typedef struct { int32_t lp; uint32_t noise; } m64_rsp_state_t;
+#define M64R_STATE_BYTES (MIDI64_MAX_VOICES * 8)
+
 /** @brief Synth state. Owns the voice pool and whatever tables the backend needs. */
 struct m64_synth_s {
     const m64_backend_t *be;
@@ -333,6 +337,13 @@ struct m64_synth_s {
 
     /* Sampled backend state. Allocated only by that backend. */
     struct m64_bank_s *bank;
+
+    /* RSP backend (rsp_synth.c): each voice's filter and noise state while the
+     * RSP renders it. Written by RSP DMA, so it gets whole data-cache lines to
+     * itself: rsp_state points at the 16-byte aligned part of the raw buffer. */
+    m64_rsp_state_t *rsp_state;
+    bool             rsp_ready;  /**< Tables and mirror flushed for RSP use */
+    uint8_t          rsp_state_raw[M64R_STATE_BYTES + 16];
 };
 
 /* ---------------------------------------------------------------- internals */
@@ -409,14 +420,15 @@ typedef struct {
  * elsewhere (the RSP backend).
  *
  * Steps every sounding voice's envelope exactly as m64_synth_render() would,
- * fills one @p out entry per sounding voice, and advances each phase by @p n
- * frames. Noise and filter state are not advanced: whoever renders the samples
+ * calls @p fn once per sounding voice (in slot order), and advances each phase
+ * by @p n frames. Noise and filter state are not advanced: whoever renders the samples
  * owns them until it hands them back into the voices.
  *
- * @return entries written (at most MIDI64_MAX_VOICES), or -1 if the synth's
+ * @return voices reported (at most MIDI64_MAX_VOICES), or -1 if the synth's
  *         backend is not the procedural one (the sampled bank renders on the CPU).
  */
-int  m64_synth_control(m64_synth_t *s, int n, m64_vctl_t *out);
+typedef void (*m64_vctl_fn)(void *ctx, const m64_vctl_t *c);
+int  m64_synth_control(m64_synth_t *s, int n, m64_vctl_fn fn, void *ctx);
 /** Flag every voice as fresh, so its next control entry carries its states. */
 void m64_synth_mark_fresh(m64_synth_t *s);
 /** Q32 phase increment for a pitch given in 1/256ths of a semitone. */

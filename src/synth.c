@@ -921,14 +921,15 @@ static void be_render(m64_synth_t *s, int32_t *out, int n) {
     }
 }
 
-int m64_synth_control(m64_synth_t *s, int n, m64_vctl_t *out) {
+int m64_synth_control(m64_synth_t *s, int n, m64_vctl_fn fn, void *ctx) {
     if (s->be != &m64_backend_procedural) return -1;
     int count = 0;
     for (int i = 0; i < MIDI64_MAX_VOICES; i++) {
         m64_voice_t *v = &s->voices[i];
         if (v->stage == M64_ENV_IDLE) continue;
 
-        m64_vctl_t *c = &out[count++];
+        m64_vctl_t vc, *c = &vc;
+        count++;
         voice_ramp(s, v, n, &c->gl0, &c->gr0, &c->dgl, &c->dgr);
         c->voice       = (uint8_t)i;
         c->fresh       = v->rsp_fresh;
@@ -946,6 +947,7 @@ int m64_synth_control(m64_synth_t *s, int n, m64_vctl_t *out) {
         /* Exactly where render_voice() would leave it: n additions of the
          * increment, wrapping the same way. */
         v->phase += v->phase_inc * (uint32_t)n;
+        fn(ctx, c);
     }
     return count;
 }
@@ -968,6 +970,7 @@ const m64_backend_t m64_backend_procedural = {
 int m64_synth_init(m64_synth_t *s, int samplerate, const midi64_config_t *cfg) {
     memset(s, 0, sizeof(*s));
     s->samplerate = samplerate;
+    s->rsp_state = (m64_rsp_state_t *)(((uintptr_t)s->rsp_state_raw + 15) & ~(uintptr_t)15);
 
     switch (cfg ? cfg->synth : MIDI64_SYNTH_PROCEDURAL) {
         case MIDI64_SYNTH_BANK:

@@ -263,3 +263,30 @@ In rough order of return per unit of effort and damage:
 Already taken, so not on the list: per-sample branches on block constants, the gain-ramp divide,
 the per-voice pan computation, recomputing gains on pitch bend, and 16-bit stores into uncached
 memory. See "What the render-path pass bought".
+
+## The RSP backend
+
+`midi64_set_rsp(true)` (the default) moves the procedural synth's per-sample
+work -- wavetable lookup and interpolation, noise, low-pass, the gain ramp, the
+stereo sum and the final clip -- into an rspq overlay (`src/rsp_midi64.S`,
+driven by `src/rsp_synth.c`). The CPU keeps the sequencer, the envelopes and
+voice allocation: roughly a tenth of what it did before. The SoundFont backend
+always renders on the CPU.
+
+- **Same bytes.** Every step is rewritten in a form the vector unit computes
+  exactly (derivations in `rsp_synth.c`). `make rsptest` renders the corpus
+  through the chunk builder and a C model of the ucode, with random chunk sizes
+  and random CPU / RSP switches, and compares with the CPU render:
+  byte-identical. On target, `midi64_rsp_check()` does the same against the
+  real ucode (60 s of a test song in ares: 0 of 2,646,016 samples differ).
+- **Whole blocks.** The mixer glue always renders whole 32-frame control
+  blocks, both backends, at most 128 frames (one RSP chunk) per append.
+- **Switching** takes effect at the next mixer read, without a click: the
+  filter and noise states follow the voices (CPU -> RSP in the voice's next
+  command, RSP -> CPU through one `rspq_highpri_sync()`).
+- **Memory.** Ucode 1.7 KB IMEM image + 0.6 KB data; DMEM 3.9 KB of 4 KB with
+  the rspq engine. CPU side: 2.8 KB of open-run records, 0.3 KB per player
+  for the filter / noise state the RSP writes back.
+- **Cost on the RSP**, per voice and 128-frame chunk: one wavetable DMA (up to
+  2 KB, skipped when the previous voice used the same table), a scalar gather
+  loop, and the vector pass; the low-pass recurrence runs one sample at a time.

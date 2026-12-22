@@ -246,6 +246,40 @@ void midi64_mixer_play(midi64_player_t *p, int ch);
 /** @brief Stop a player attached with midi64_mixer_play() and free its channel. */
 void midi64_mixer_stop(midi64_player_t *p);
 
+/**
+ * @brief Choose where mixer-attached players synthesise: RSP (default) or CPU.
+ *
+ * With the RSP on, the procedural synth keeps only its per-block work on the
+ * CPU (sequencer, envelopes) and queues the per-sample work as an rspq
+ * overlay -- the same bytes come out either way. The SoundFont backend always
+ * renders on the CPU.
+ *
+ * Takes effect at each player's next mixer read, mid-song and without a click.
+ * Switching to the CPU waits once for the RSP to finish the queued audio.
+ */
+void midi64_set_rsp(bool on);
+
+/** @brief Current choice of midi64_set_rsp(). */
+bool midi64_get_rsp(void);
+
+/** @brief Result of midi64_rsp_check(). */
+typedef struct {
+    uint32_t samples;      /**< int16 samples compared (frames x 2) */
+    uint32_t differ;       /**< samples that are not identical */
+    int      max_abs;      /**< largest absolute difference */
+    uint64_t sum_sq;       /**< sum of squared differences (RMS = sqrt(sum_sq / samples)) */
+    int      peak_voices;  /**< most voices sounding in one block */
+} midi64_rsp_check_t;
+
+/**
+ * @brief Self-test: render @p frames of @p song on the CPU and on the RSP from
+ * the same start, and compare. Blocks (waits for the RSP every 128 frames) and
+ * allocates two players: for test builds, not for the game loop.
+ * @return MIDI64_OK, or the player-init error.
+ */
+int midi64_rsp_check(const midi64_song_t *song, int samplerate, int frames,
+                     midi64_rsp_check_t *res);
+
 #endif /* N64 */
 
 #ifdef __cplusplus

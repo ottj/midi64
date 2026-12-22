@@ -16,9 +16,12 @@ N64_CFLAGS += -Iinclude -Isrc
 
 # The engine core. mixer_glue.c compiles to nothing off-target: its whole body
 # is inside #ifdef N64, so the same list works for both builds.
-CORE_SRC = src/midi64.c src/smf.c src/seq.c src/synth.c src/patches.c src/bank.c
+CORE_SRC = src/midi64.c src/smf.c src/seq.c src/synth.c src/patches.c src/bank.c \
+           src/rsp_synth.c
 N64_SRC  = $(CORE_SRC) src/mixer_glue.c demo/main.c
-N64_OBJS = $(N64_SRC:%.c=$(BUILD_DIR)/%.o)
+# The RSP synth's ucode (n64.mk assembles rsp*.S as RSP code).
+N64_ASM  = src/rsp_midi64.S
+N64_OBJS = $(N64_SRC:%.c=$(BUILD_DIR)/%.o) $(N64_ASM:%.S=$(BUILD_DIR)/%.o)
 
 # --------------------------------------------------------------- ROM target --
 
@@ -92,7 +95,16 @@ $(BUILD_DIR)/render: tools/render.c $(CORE_SRC) include/midi64.h src/midi64_inte
 	@mkdir -p $(BUILD_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ tools/render.c $(CORE_SRC) -lm
 
-test: host
+# The RSP backend's arithmetic against the CPU render, through a C model of
+# the ucode (the ucode itself is checked on target: see docs/PERF.md).
+$(BUILD_DIR)/rsptest: tools/rsptest.c $(CORE_SRC) include/midi64.h src/midi64_internal.h src/rsp_synth.h src/rsp_midi64.h
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ tools/rsptest.c $(CORE_SRC) -lm
+
+rsptest: $(BUILD_DIR)/rsptest
+	@$(BUILD_DIR)/rsptest testdata/*.mid
+
+test: host rsptest
 	@tools/hosttest.sh $(BUILD_DIR)/render
 
 clean:
@@ -100,4 +112,4 @@ clean:
 
 -include $(wildcard $(BUILD_DIR)/*.d) $(wildcard $(BUILD_DIR)/*/*.d)
 
-.PHONY: all clean host test
+.PHONY: all clean host test rsptest

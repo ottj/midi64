@@ -31,6 +31,7 @@
 #include <string.h>
 
 #include "midi64_internal.h"
+#include "rsp_synth.h"
 
 /** @brief Concurrent midi64 waveforms. Two is already generous -- one for music
  *  and one for a crossfade to the next track. */
@@ -43,7 +44,11 @@ typedef struct {
     midi64_player_t *player;
     int              ch;
     bool             used;
+    bool             on_rsp;   /**< The player's voices are being rendered on the RSP */
 } m64_attach_t;
+
+/** @brief Render on the RSP when the player's backend allows it. */
+static bool want_rsp = true;
 
 /** @brief Largest single samplebuffer_append(), in frames: four control blocks,
  *  equal to libdragon's SAMPLEBUFFER_MARGIN_UNITS. */
@@ -88,13 +93,35 @@ static void m64_wave_read(void *ctx, samplebuffer_t *sbuf, int wpos, int wlen,
      *
      * bps was set from bits*channels = 32, so one "sample" here is one stereo
      * frame and the pointer is good for n*4 bytes. */
+    midi64_player_t *p = a->player;
+    bool rsp = want_rsp && p->synth && p->synth->be == &m64_backend_procedural;
+    if (rsp != a->on_rsp) {
+        /* Switch between backends with the voices sounding and no click: the
+         * filter and noise states follow the voices. CPU -> RSP: each voice's
+         * next run carries its states. RSP -> CPU: wait for the RSP and copy
+         * them back. */
+        if (rsp) m64_synth_mark_fresh(p->synth);
+        else     m64r_handback(p->synth);
+        a->on_rsp = rsp;
+    }
+
     int left = (wlen + M64_CTRL_BLOCK - 1) & ~(M64_CTRL_BLOCK - 1);
     while (left > 0) {
         int n = left < M64_MIXER_APPEND ? left : M64_MIXER_APPEND;
         int16_t *dst = (int16_t *)samplebuffer_append(sbuf, n);
-        midi64_player_render(a->player, dst, n);
+        if (!rsp || m64r_render(p, dst, n / M64_CTRL_BLOCK) != 0)
+            midi64_player_render(p, dst, n);
         left -= n;
     }
+}
+
+void midi64_set_rsp(bool on) {
+    if (on) m64r_init();
+    want_rsp = on;
+}
+
+bool midi64_get_rsp(void) {
+    return want_rsp;
 }
 
 void midi64_mixer_play(midi64_player_t *p, int ch) {
@@ -123,6 +150,11 @@ void midi64_mixer_play(midi64_player_t *p, int ch) {
     a->wave.loop_len  = 0;
     a->wave.read      = m64_wave_read;
     a->wave.ctx       = a;
+    /* Samples may come from the RSP backend's commands: the samplebuffer then
+     * routes its own copies through the same queue, after them. Harmless for
+     * the CPU backend, so it holds in both modes and a switch needs nothing. */
+    a->wave.rsp_written = true;
+    if (want_rsp) m64r_init();
 
     mixer_ch_play(ch, &a->wave);
 }
@@ -133,6 +165,9 @@ void midi64_mixer_stop(midi64_player_t *p) {
     mixer_ch_stop(a->ch);
     /* A stereo waveform occupies two mixer channels; mixer_ch_stop() on the
      * first releases the pair. */
+    /* Queued RSP chunks still DMA into this player's state mirror: let them
+     * land before the caller may close the player and free it. */
+    if (a->on_rsp) rspq_highpri_sync();
     a->used = false;
     a->player = NULL;
 }
