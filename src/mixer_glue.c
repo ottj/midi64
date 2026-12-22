@@ -45,6 +45,12 @@ typedef struct {
     bool             used;
 } m64_attach_t;
 
+/** @brief Largest single samplebuffer_append(), in frames: four control blocks,
+ *  equal to libdragon's SAMPLEBUFFER_MARGIN_UNITS. */
+#define M64_MIXER_APPEND (4 * M64_CTRL_BLOCK)
+_Static_assert(M64_MIXER_APPEND <= SAMPLEBUFFER_MARGIN_UNITS,
+               "an append must fit the samplebuffer's wrap margin");
+
 static m64_attach_t attachments[MIDI64_MIXER_MAX_ATTACH];
 
 static m64_attach_t *find_attach(const midi64_player_t *p) {
@@ -68,10 +74,27 @@ static void m64_wave_read(void *ctx, samplebuffer_t *sbuf, int wpos, int wlen,
     (void)wpos;
     (void)seeking;
 
-    /* bps was set from bits*channels = 32, so one "sample" here is one stereo
-     * frame and this pointer is good for wlen*4 bytes. */
-    int16_t *dst = (int16_t *)samplebuffer_append(sbuf, wlen);
-    midi64_player_render(a->player, dst, wlen);
+    /* Whole control blocks only. The envelope advances one full step per
+     * block, so a request that ended mid-block used to give that block's
+     * envelope a full step over fewer frames -- envelopes ran slightly fast,
+     * by an amount that depended on how the mixer happened to slice its
+     * requests. Rounding up makes the output independent of the slicing
+     * (the surplus stays in the samplebuffer for the next request, which the
+     * WaveformRead contract allows), and it is what lets the RSP backend
+     * (rsp_synth.c) render the same bytes: it works in whole blocks.
+     *
+     * At most M64_MIXER_APPEND frames per append: a larger append could wrap
+     * the ring past the samplebuffer's 128-unit margin.
+     *
+     * bps was set from bits*channels = 32, so one "sample" here is one stereo
+     * frame and the pointer is good for n*4 bytes. */
+    int left = (wlen + M64_CTRL_BLOCK - 1) & ~(M64_CTRL_BLOCK - 1);
+    while (left > 0) {
+        int n = left < M64_MIXER_APPEND ? left : M64_MIXER_APPEND;
+        int16_t *dst = (int16_t *)samplebuffer_append(sbuf, n);
+        midi64_player_render(a->player, dst, n);
+        left -= n;
+    }
 }
 
 void midi64_mixer_play(midi64_player_t *p, int ch) {
