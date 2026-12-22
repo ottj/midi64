@@ -660,6 +660,7 @@ void m64_synth_note_on(m64_synth_t *s, const m64_channel_t *c, int chn, int note
     update_gains(s, v, c);
     v->env = 0;
     m64_env_enter(s, v, M64_ENV_ATTACK);
+    v->rsp_fresh = true;
 }
 
 void m64_synth_note_off(m64_synth_t *s, const m64_channel_t *c, int chn, int note) {
@@ -872,23 +873,36 @@ void render_voice(m64_voice_t *v, int32_t *out, int n,
  * @p n must not exceed M64_CTRL_BLOCK: the envelope is evaluated once per call
  * and ramped linearly across the block.
  */
+/**
+ * @brief The control half of a voice's block: one envelope step, and the gain
+ * ramp across the block that it implies.
+ *
+ * Gain is ramped per sample rather than held per block. A 2 ms attack spans
+ * barely one block at 22 kHz, so a stepped envelope puts an audible click on
+ * the front of every piano note.
+ *
+ * Shared by be_render() and m64_synth_control(), so the CPU and RSP renders
+ * cannot drift apart on envelope or gain arithmetic.
+ */
+static inline void voice_ramp(m64_synth_t *s, m64_voice_t *v, int n,
+                              int32_t *gl0, int32_t *gr0, int32_t *dgl, int32_t *dgr) {
+    int32_t e0 = v->env;
+    int32_t e1 = m64_env_tick(s, v);
+    *gl0 = (e0 * v->gain_l) >> M64_Q15;
+    *gr0 = (e0 * v->gain_r) >> M64_Q15;
+    int32_t gl1 = (e1 * v->gain_l) >> M64_Q15;
+    int32_t gr1 = (e1 * v->gain_r) >> M64_Q15;
+    *dgl = m64_ramp_step(gl1 - *gl0, n);
+    *dgr = m64_ramp_step(gr1 - *gr0, n);
+}
+
 static void be_render(m64_synth_t *s, int32_t *out, int n) {
     for (int i = 0; i < MIDI64_MAX_VOICES; i++) {
         m64_voice_t *v = &s->voices[i];
         if (v->stage == M64_ENV_IDLE) continue;
 
-        int32_t e0 = v->env;
-        int32_t e1 = m64_env_tick(s, v);
-
-        /* Gain is ramped per sample rather than held per block. A 2 ms attack
-         * spans barely one block at 22 kHz, so a stepped envelope puts an
-         * audible click on the front of every piano note. */
-        int32_t gl0 = (e0 * v->gain_l) >> M64_Q15;
-        int32_t gr0 = (e0 * v->gain_r) >> M64_Q15;
-        int32_t gl1 = (e1 * v->gain_l) >> M64_Q15;
-        int32_t gr1 = (e1 * v->gain_r) >> M64_Q15;
-        int32_t dgl = m64_ramp_step(gl1 - gl0, n);
-        int32_t dgr = m64_ramp_step(gr1 - gr0, n);
+        int32_t gl0, gr0, dgl, dgr;
+        voice_ramp(s, v, n, &gl0, &gr0, &dgl, &dgr);
 
         int sel = (v->bk.proc.noise_mix ? 4 : 0)
                 | (v->bk.proc.lp_coeff  ? 2 : 0)
@@ -905,6 +919,39 @@ static void be_render(m64_synth_t *s, int32_t *out, int n) {
             default:render_voice(v, out, n, gl0, gr0, dgl, dgr, 1, 1, 1); break;
         }
     }
+}
+
+int m64_synth_control(m64_synth_t *s, int n, m64_vctl_t *out) {
+    if (s->be != &m64_backend_procedural) return -1;
+    int count = 0;
+    for (int i = 0; i < MIDI64_MAX_VOICES; i++) {
+        m64_voice_t *v = &s->voices[i];
+        if (v->stage == M64_ENV_IDLE) continue;
+
+        m64_vctl_t *c = &out[count++];
+        voice_ramp(s, v, n, &c->gl0, &c->gr0, &c->dgl, &c->dgr);
+        c->voice       = (uint8_t)i;
+        c->fresh       = v->rsp_fresh;
+        c->table       = v->bk.proc.table;
+        c->mask        = v->bk.proc.mask;
+        c->shift       = (uint8_t)v->bk.proc.shift;
+        c->phase       = v->phase;
+        c->inc         = v->phase_inc;
+        c->noise_mix   = v->bk.proc.noise_mix;
+        c->lp_coeff    = v->bk.proc.lp_coeff;
+        c->noise_state = v->bk.proc.noise_state;
+        c->lp_state    = v->bk.proc.lp_state;
+        v->rsp_fresh = false;
+
+        /* Exactly where render_voice() would leave it: n additions of the
+         * increment, wrapping the same way. */
+        v->phase += v->phase_inc * (uint32_t)n;
+    }
+    return count;
+}
+
+void m64_synth_mark_fresh(m64_synth_t *s) {
+    for (int i = 0; i < MIDI64_MAX_VOICES; i++) s->voices[i].rsp_fresh = true;
 }
 
 const m64_backend_t m64_backend_procedural = {

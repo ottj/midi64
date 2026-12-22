@@ -216,6 +216,9 @@ typedef struct m64_voice_s {
     bool     sustained;     /**< Note-off seen but held by the sustain pedal */
     bool     one_shot;      /**< Percussion: rings out on its own, note-off ignored */
     uint32_t age;           /**< Sequence number at note-on; oldest is stolen first */
+    bool     rsp_fresh;     /**< Started (or handed over) since the RSP backend last
+                             *   saw it: its next RSP run carries the filter and noise
+                             *   state instead of reading the RSP's copy. */
 
     /* pitch, recomputed when the note bends or the channel's bend range changes */
     int32_t  base_pitch_q8; /**< Unbent pitch. For drums this is the kit pitch, not the key. */
@@ -382,6 +385,40 @@ void m64_synth_update_gains  (m64_synth_t *s, const m64_channel_t *ch, int chn);
 void m64_synth_update_channel(m64_synth_t *s, const m64_channel_t *ch, int chn);
 void m64_synth_render(m64_synth_t *s, int32_t *out, int nframes);
 int  m64_synth_active(const m64_synth_t *s);
+/** @brief One sounding voice's parameters for one control block, as the RSP
+ *  backend needs them: everything render_voice() uses, with the envelope
+ *  already stepped. See m64_synth_control(). */
+typedef struct {
+    const int16_t *table;   /**< Selected wavetable */
+    uint32_t mask;          /**< Table length - 1 */
+    uint32_t phase;         /**< Q32 phase at the start of the block */
+    uint32_t inc;           /**< Q32 phase increment per frame */
+    int32_t  gl0, gr0;      /**< Gains at the first frame, Q15 */
+    int32_t  dgl, dgr;      /**< Gain step per frame */
+    int32_t  noise_mix;     /**< Q15, 0 = no noise */
+    int32_t  lp_coeff;      /**< Q15, 0 = no filter */
+    uint32_t noise_state;   /**< Valid when @ref fresh */
+    int32_t  lp_state;      /**< Valid when @ref fresh */
+    uint8_t  shift;         /**< Q32 phase -> table index shift */
+    uint8_t  voice;         /**< Slot in m64_synth_s::voices */
+    bool     fresh;         /**< Voice (re)started: the RSP must take the states above */
+} m64_vctl_t;
+
+/**
+ * @brief The control half of a block, for a renderer that does the sample work
+ * elsewhere (the RSP backend).
+ *
+ * Steps every sounding voice's envelope exactly as m64_synth_render() would,
+ * fills one @p out entry per sounding voice, and advances each phase by @p n
+ * frames. Noise and filter state are not advanced: whoever renders the samples
+ * owns them until it hands them back into the voices.
+ *
+ * @return entries written (at most MIDI64_MAX_VOICES), or -1 if the synth's
+ *         backend is not the procedural one (the sampled bank renders on the CPU).
+ */
+int  m64_synth_control(m64_synth_t *s, int n, m64_vctl_t *out);
+/** Flag every voice as fresh, so its next control entry carries its states. */
+void m64_synth_mark_fresh(m64_synth_t *s);
 /** Q32 phase increment for a pitch given in 1/256ths of a semitone. */
 uint32_t m64_pitch_to_inc(const m64_synth_t *s, int32_t pitch_q8);
 
