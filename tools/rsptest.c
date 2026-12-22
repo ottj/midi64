@@ -9,7 +9,10 @@
  * ucode -- the vector unit's integer rules (vmudm, vmadm, vmudn + vsar,
  * saturating vadd / vsub, vaddc carries, the FLUSH accumulator) written out
  * per lane. The second render also switches backend at random chunks, through
- * the same hand-over the mixer glue does, and uses random chunk sizes.
+ * the same hand-over the mixer glue does, and uses random chunk sizes. A third
+ * pass changes the master volume at random, unity and boosts included, and
+ * routes by m64r_eligible() as the glue does: players at unity or above must
+ * fall back to the CPU, not render 1 LSB off.
  *
  * Passes when the two are byte-identical. This proves the record format, the
  * builder and the arithmetic; the ucode itself is compared with the CPU render
@@ -139,7 +142,10 @@ static void handback(m64_synth_t *s) {
 static uint32_t rng = 12345;
 static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
 
-static int check(const char *path, int switching) {
+/* mode 0: RSP only, whole chunks. 1: random chunks + random switches.
+ * 2: as 1, plus random master volumes (<= 40000), routed by m64r_eligible(). */
+static int check(const char *path, int mode) {
+    int switching = mode >= 1;
     midi64_song_t song;
     if (midi64_song_load(&song, path) != MIDI64_OK) { printf("  LOAD FAIL %s\n", path); return 1; }
     midi64_config_t cfg = { MIDI64_SYNTH_PROCEDURAL, NULL, true, 0 };
@@ -157,7 +163,14 @@ static int check(const char *path, int switching) {
 
     while (frames < (long)SECONDS * RATE) {
         int nb = switching ? 1 + (int)(rnd() % M64R_BLOCKS) : M64R_BLOCKS;
+        if (mode == 2 && rnd() % 8 == 0) {
+            static const int vols[] = { 16384, 32767, 32768, 40000, 8000, 0 };
+            int v = vols[rnd() % 6];
+            midi64_player_set_volume(&pc, v);
+            midi64_player_set_volume(&pr, v);
+        }
         bool rsp = switching ? (rnd() % 4) != 0 : true;
+        if (mode == 2) rsp = rsp && m64r_eligible(&pr);
         if (rsp != on_rsp) {
             if (rsp) m64_synth_mark_fresh(pr.synth);
             else     handback(pr.synth);
@@ -177,8 +190,8 @@ static int check(const char *path, int switching) {
         }
         frames += nb * 32;
     }
-    printf("  %s %-40s %ld frames (%ld rsp / %ld cpu chunks): %ld samples differ, max %d\n",
-           diffs ? "FAIL" : "ok  ", path, frames, rsp_chunks, cpu_chunks, diffs, maxd);
+    printf("  %s m%d %-40s %ld frames (%ld rsp / %ld cpu chunks): %ld samples differ, max %d\n",
+           diffs ? "FAIL" : "ok  ", mode, path, frames, rsp_chunks, cpu_chunks, diffs, maxd);
     midi64_player_close(&pc);
     midi64_player_close(&pr);
     midi64_song_close(&song);
@@ -191,6 +204,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         fail |= check(argv[i], 0);
         fail |= check(argv[i], 1);
+        fail |= check(argv[i], 2);
     }
     printf(fail ? "FAIL\n" : "PASS\n");
     return fail;

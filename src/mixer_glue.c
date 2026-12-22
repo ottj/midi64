@@ -1,6 +1,7 @@
 /**
  * @file mixer_glue.c
- * @brief The only file in midi64 that knows libdragon exists.
+ * @brief midi64 on the libdragon mixer. With rsp_synth.c's N64 half, the only
+ * code in midi64 that knows libdragon exists.
  *
  * midi64 presents itself to the mixer as a single stereo waveform_t of unknown
  * length. Every voice is summed inside midi64_player_render(), so a 32-note
@@ -94,7 +95,9 @@ static void m64_wave_read(void *ctx, samplebuffer_t *sbuf, int wpos, int wlen,
      * bps was set from bits*channels = 32, so one "sample" here is one stereo
      * frame and the pointer is good for n*4 bytes. */
     midi64_player_t *p = a->player;
-    bool rsp = want_rsp && p->synth && p->synth->be == &m64_backend_procedural;
+    /* Not eligible (SoundFont backend, master volume at unity or above): CPU,
+     * through the same hand-over as a midi64_set_rsp() switch. */
+    bool rsp = want_rsp && m64r_eligible(p);
     if (rsp != a->on_rsp) {
         /* Switch between backends with the voices sounding and no click: the
          * filter and noise states follow the voices. CPU -> RSP: each voice's

@@ -290,3 +290,18 @@ always renders on the CPU.
 - **Cost on the RSP**, per voice and 128-frame chunk: one wavetable DMA (up to
   2 KB, skipped when the previous voice used the same table), a scalar gather
   loop, and the vector pass; the low-pass recurrence runs one sample at a time.
+- **Master volume** below unity (<= 32767) only: FLUSH scales by a signed
+  16-bit factor. A player at unity or above stays on the CPU (`m64r_eligible`),
+  moved across with the normal hand-over when its volume changes.
+- **Needs a libdragon with in-highpri sync.** Switching RSP -> CPU calls
+  `rspq_highpri_sync()` from inside the mixer's read callback, i.e. while the
+  mixer's highpri burst is still open. Stock libdragon waits for the burst's
+  epilog there and never returns; the fork this was written against
+  (`rspq-lowpri-queue-32k`, rspq.c `rspq_highpri_sync`) waits for the RSP to
+  halt at the write pointer instead. `midi64_mixer_stop()` syncs the same way.
+- **Dense songs and the highpri buffer.** Every voice run is a fixed 22-word
+  command, even when it covers one block. The game's cues peak at 11 runs per
+  128-frame chunk (247 words); the densest songs tried reach 50 runs (1,105
+  words), more than libdragon's 512-word highpri buffer, so the CPU waits for
+  the RSP inside the poll. Per-length commands (10 / 14 / 18 / 22 words) would
+  cut it; not done yet.

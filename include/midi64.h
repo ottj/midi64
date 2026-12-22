@@ -256,6 +256,11 @@ void midi64_mixer_stop(midi64_player_t *p);
  *
  * Takes effect at each player's next mixer read, mid-song and without a click.
  * Switching to the CPU waits once for the RSP to finish the queued audio.
+ * A player whose master volume is at unity (32768) or above renders on the
+ * CPU regardless: the RSP path is byte-identical only below it.
+ *
+ * Call it from the thread that polls the mixer (mixer_try_play / mixer_poll):
+ * the read callback picks the choice up without a lock.
  */
 void midi64_set_rsp(bool on);
 

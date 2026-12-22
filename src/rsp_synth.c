@@ -123,6 +123,11 @@ static int add_block(const m64r_sink_t *k, m64_synth_t *s, int b) {
     return m64_synth_control(s, M64_CTRL_BLOCK, add_voice, &ac);
 }
 
+bool m64r_eligible(const midi64_player_t *p) {
+    return p && p->seq && p->synth && p->synth->be == &m64_backend_procedural &&
+           p->master_volume <= 32767;
+}
+
 int m64r_render_chunk(midi64_player_t *p, int16_t *out, int nblocks, const m64r_sink_t *k) {
     if (!p || !p->seq || !p->synth || nblocks < 1 || nblocks > M64R_BLOCKS) return -1;
     if (p->synth->be != &m64_backend_procedural) return -1;
@@ -151,7 +156,10 @@ int m64r_render_chunk(midi64_player_t *p, int16_t *out, int nblocks, const m64r_
     for (int i = 0; i < MIDI64_MAX_VOICES; i++) close_run(k, i);
 
     int vol = p->master_volume;
-    if (vol > 32767) vol = 32767;   /* unity is one past int16; 1/32768 quieter */
+    /* FLUSH multiplies by a signed 16-bit volume. Above 32767 the CPU render
+     * differs, which is why m64r_eligible() keeps such players on the CPU;
+     * the clamp only keeps a caller that ignored it in range. */
+    if (vol > 32767) vol = 32767;
     if (vol < 0) vol = 0;
     k->flush(k->ctx, out, nblocks, counts, vol);
     return 0;

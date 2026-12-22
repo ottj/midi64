@@ -55,6 +55,16 @@ typedef struct {
  */
 int m64r_render_chunk(midi64_player_t *p, int16_t *out, int nblocks, const m64r_sink_t *k);
 
+/**
+ * @brief True if @p p renders the same bytes on the RSP as on the CPU: the
+ * procedural backend, at a master volume of at most 32767 (FLUSH multiplies
+ * by a signed 16-bit volume, so unity 32768 and boosts would differ). A player
+ * that is not eligible stays on the CPU; the caller moves it across with the
+ * normal hand-over when this changes (a volume raised to unity, say), never
+ * chunk by chunk, or the filter and noise states end up on the wrong side.
+ */
+bool m64r_eligible(const midi64_player_t *p);
+
 #ifdef N64
 /** Register the overlay. Idempotent. */
 void m64r_init(void);
